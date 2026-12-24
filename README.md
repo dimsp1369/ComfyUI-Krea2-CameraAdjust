@@ -73,3 +73,19 @@ Restart ComfyUI and hard-refresh the browser (`Ctrl+F5`).
 ## License
 
 MIT License — Copyright (c) 2026 Dmitrii Spiridonov.
+
+## Option 3 branch: lazy on-release live preview (`exp/option3-lazy-prerender`)
+
+The pause opens immediately (no upfront pre-rendering) and shows the clean v1.2 single-view 3D depth mesh while you drag. When you release the mouse or a slider, the node renders **one** fast placeholder of the draft for the current camera and prompt, and shows it as a full replacement of the viewport (no blending, no ghosting). Starting to drag again switches back to the 60 FPS mesh instantly.
+
+- `live_preview`: `Auto on Release` (default), `Manual Button Only`, or `Off`.
+- `preview_steps` (default 3) and `preview_size` (default 384, longest side).
+- Optional `model`, `clip`, `vae` (and `negative`). If `model`, `clip`, or `vae` is missing, or `live_preview` is `Off`, the node behaves like v1.2.
+
+The placeholder uses the same conditioning path as Pass 2 (`TextEncodeQwenImageEditPlus`, draft as `image1`) with `euler` / `simple` / cfg 1.0. Rendering runs on the paused execution thread, so it never races other GPU work, and ComfyUI Cancel still interrupts the pause. Results are cached per pause session, keyed by yaw / pitch / zoom rounded to 3 and the prompt text. A neutral camera shows the original draft without rendering.
+
+Widget controls: **Render Preview** renders the current camera on demand, **Auto** toggles auto-render on release, and **Showing: Live Preview / 3D Draft** switches between the rendered placeholder and the 3D mesh for comparison. On Play, the `preview_image` output is the live preview if it is currently shown, otherwise the captured WebGL frame.
+
+Pass 2 prompts drop conflicting framing phrases from `scene_prompt` (for example `slightly low angle`, `close-up`, `wide shot`). If the cleaned scene prompt is longer than 80 words, a short `Final camera instruction:` sentence is appended at the end.
+
+The baseline before this experiment is tagged `v1.2-base`. The earlier multi-view experiment lives on `exp/option2-3d-prerender`.

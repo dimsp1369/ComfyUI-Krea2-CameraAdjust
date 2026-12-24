@@ -2,7 +2,7 @@
   "id": "8e44c2e1-7a91-4d2c-9a5f-22a1d88b0311",
   "revision": 0,
   "last_node_id": 21,
-  "last_link_id": 27,
+  "last_link_id": 30,
   "nodes": [
     {
       "id": 1,
@@ -145,7 +145,8 @@
           "type": "MODEL",
           "links": [
             6,
-            19
+            19,
+            28
           ]
         }
       ],
@@ -182,7 +183,8 @@
           "type": "CLIP",
           "links": [
             4,
-            15
+            15,
+            29
           ]
         }
       ],
@@ -219,7 +221,8 @@
           "links": [
             11,
             16,
-            24
+            24,
+            30
           ]
         }
       ],
@@ -490,8 +493,8 @@
         60
       ],
       "size": [
-        500,
-        780
+        520,
+        860
       ],
       "flags": {},
       "order": 12,
@@ -511,6 +514,26 @@
           "name": "scene_prompt",
           "type": "STRING",
           "link": 27
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 28
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 29
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 30
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": null
         }
       ],
       "outputs": [
@@ -553,7 +576,10 @@
       "widgets_values": [
         "Always Pause",
         "Auto (Depth Anything V2 Small)",
-        "Universal Edit (Preserve Scene)"
+        "Universal Edit (Preserve Scene)",
+        "Auto on Release",
+        3,
+        384
       ]
     },
     {
@@ -1093,6 +1119,30 @@
       13,
       2,
       "STRING"
+    ],
+    [
+      28,
+      4,
+      0,
+      13,
+      3,
+      "MODEL"
+    ],
+    [
+      29,
+      5,
+      0,
+      13,
+      4,
+      "CLIP"
+    ],
+    [
+      30,
+      6,
+      0,
+      13,
+      5,
+      "VAE"
     ]
   ],
   "groups": [

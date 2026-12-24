@@ -90,6 +90,57 @@ function joinClauses(clauses) {
     return `${clauses.slice(0, -1).join(", ")}, and ${clauses[clauses.length - 1]}`;
 }
 
+// scene_prompt camera-conflict cleanup (mirror of nodes.py strip_camera_conflicts)
+// ---------------------------------------------------------------------------
+const CAMERA_CONFLICT_PATTERNS = [
+    String.raw`(?:slightly|somewhat|a\s+bit|very|extremely|dramatic(?:ally)?|strongly)?\s*(?:low|high)[\s-]+angle(?:\s+(?:shot|view|perspective))?(?:\s+(?:looking|shot)\s+(?:up|down)(?:\s+(?:at|on|toward|towards)\s+(?:the\s+)?\w+)?)?`,
+    String.raw`(?:bird|bird's|bird\u2019s|birds)[\s-]*eye(?:'s|\u2019s)?[\s-]+(?:view|shot|perspective|angle)(?:\s+(?:looking\s+down|from\s+above))?`,
+    String.raw`(?:worm|worm's|worm\u2019s|worms)[\s-]*eye(?:'s|\u2019s)?[\s-]+(?:view|shot|perspective|angle)(?:\s+(?:looking\s+up|from\s+below))?`,
+    String.raw`(?:top[\s-]down|overhead|aerial)\s+(?:view|shot|perspective|angle)`,
+    String.raw`(?:eye[\s-]level)(?:\s+(?:view|shot|perspective|angle))?`,
+    String.raw`dutch[\s-]+(?:angle|tilt)`,
+    String.raw`(?:shot|view|seen|photographed|filmed|captured)\s+from\s+(?:below|above|underneath|beneath)`,
+    String.raw`from\s+(?:below|above|underneath|beneath)(?=\s*[,.;:]|\s*$|\n)`,
+    String.raw`(?:extreme\s+|medium\s+)?close[\s-]?up(?:\s+(?:shot|view))?`,
+    String.raw`(?:extreme\s+|medium[\s-])?wide[\s-]+(?:shot|angle\s+shot|establishing\s+shot)`,
+    String.raw`(?:medium|long|establishing|full)\s+shot`,
+    String.raw`(?:macro|fisheye)\s+(?:shot|view|lens\s+shot)`,
+];
+const CAMERA_CONFLICT_RE = new RegExp(
+    String.raw`(?<![\w-])(?:(?:a|an|the)\s+)?(?:` + CAMERA_CONFLICT_PATTERNS.map((x) => `(?:${x})`).join("|") + String.raw`)(?![\w-])`,
+    "gi"
+);
+const LONG_SCENE_PROMPT_WORDS = 80;
+
+function stripCameraConflicts(scenePrompt) {
+    const text = typeof scenePrompt === "string" ? scenePrompt : "";
+    if (!text.trim()) return "";
+    const outLines = [];
+    for (const line of text.split("\n")) {
+        CAMERA_CONFLICT_RE.lastIndex = 0;
+        let cleaned = line.replace(CAMERA_CONFLICT_RE, "");
+        if (cleaned === line) {
+            outLines.push(line);
+            continue;
+        }
+        cleaned = cleaned.replace(/[ \t]{2,}/g, " ");
+        cleaned = cleaned.replace(/,(?:\s*,)+/g, ",");
+        cleaned = cleaned.replace(/\s+,/g, ",");
+        cleaned = cleaned.replace(/,\s*([.;:!?])/g, "$1");
+        cleaned = cleaned.replace(/([.;:!?])\s*,/g, "$1");
+        cleaned = cleaned.replace(/^\s*[,;:]\s*/, "");
+        cleaned = cleaned.replace(/\s*[,;]\s*$/, "");
+        cleaned = cleaned.replace(/[ \t]{2,}/g, " ").trim();
+        if (cleaned || !line.trim()) outLines.push(cleaned);
+    }
+    return outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function wordCount(text) {
+    const m = String(text || "").match(/\S+/g);
+    return m ? m.length : 0;
+}
+
 function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, scenePrompt = "") {
     const hc = Math.max(-180, Math.min(180, Number(h) || 0));
     const vc = Math.max(-60, Math.min(60, Number(v) || 0));
@@ -97,7 +148,8 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
     const hAbs = Math.abs(hc);
     const vAbs = Math.abs(vc);
     const zAbs = Math.abs(zc);
-    const sp = String(scenePrompt || "").trim();
+    const spOriginal = String(scenePrompt || "").trim();
+    const sp = spOriginal ? stripCameraConflicts(spOriginal) : "";
 
     const clauses = [];
 
@@ -139,7 +191,7 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
     }
 
     if (clauses.length === 0) {
-        return sp;
+        return spOriginal;
     }
 
     const joined = joinClauses(clauses);
@@ -154,12 +206,18 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
 
     const s = String(promptStyle || "").trim().toLowerCase();
     const isShort = s === "short" || s === "camera" || s === "camera only" || s === "camera only (short)" || s === "short camera only";
+    let merged;
     if (isShort) {
         const base = `${action}${anchorNote}`;
-        return sp ? `${base}. Preserve: ${sp}` : base;
+        merged = sp ? `${base}. Preserve: ${sp}` : base;
+    } else {
+        const base = `${action}${anchorNote}. Keep the exact same subject, environment, lighting, colors, and visual style from the reference image.`;
+        merged = sp ? `${base} Preserve these scene details: ${sp}` : base;
     }
-    const base = `${action}${anchorNote}. Keep the exact same subject, environment, lighting, colors, and visual style from the reference image.`;
-    return sp ? `${base} Preserve these scene details: ${sp}` : base;
+    if (sp && wordCount(sp) > LONG_SCENE_PROMPT_WORDS) {
+        merged = `${merged.replace(/\s+$/, "")} Final camera instruction: ${action}${anchorNote}.`;
+    }
+    return merged;
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +434,22 @@ function drawOrbitGizmo(canvas, yawDeg, pitchDeg, zoomPct, hasDepth) {
 // ---------------------------------------------------------------------------
 // Per-node interactive widget controller
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Option 3: lazy on-release live preview helpers
+// ---------------------------------------------------------------------------
+const LIVE_DEBOUNCE_MS = 450;
+const LIVE_POLL_MS = 700;
+const LIVE_NEUTRAL_EPS = 5.0;
+
+function isNeutralCamera(yaw, pitch, zoom) {
+    return Math.abs(yaw) < LIVE_NEUTRAL_EPS && Math.abs(pitch) < LIVE_NEUTRAL_EPS && Math.abs(zoom) < LIVE_NEUTRAL_EPS;
+}
+
+function sameCamera(a, b) {
+    if (!a || !b) return false;
+    return Math.abs(a.yaw - b.yaw) < 0.51 && Math.abs(a.pitch - b.pitch) < 0.51 && Math.abs(a.zoom - b.zoom) < 0.51;
+}
+
 const nodeControllers = new Set();
 
 function findControllerByNodeId(nodeId) {
@@ -402,7 +476,7 @@ function getScenePromptFromNode(node, payloadScenePrompt) {
 }
 
 function createCameraAdjustWidget(node) {
-    const styleId = "camera-adjust-styles-v1";
+    const styleId = "camera-adjust-styles-v3-live";
     if (!document.getElementById(styleId)) {
         const styleEl = document.createElement("style");
         styleEl.id = styleId;
@@ -496,11 +570,84 @@ function createCameraAdjustWidget(node) {
             }
             .ca-gizmo-canvas {
                 position: absolute;
+                z-index: 4;
                 top: 8px;
                 right: 8px;
                 width: 78px;
                 height: 78px;
                 pointer-events: none;
+            }
+            .ca-live-img {
+                position: absolute;
+                inset: 0;
+                width: 100%;
+                height: 100%;
+                object-fit: contain;
+                background: #12141a;
+                display: none;
+                pointer-events: none;
+            }
+            .ca-live-pill {
+                position: absolute;
+                left: 8px;
+                bottom: 8px;
+                display: none;
+                align-items: center;
+                gap: 6px;
+                padding: 3px 8px;
+                border-radius: 999px;
+                font-size: 10px;
+                font-weight: 600;
+                background: rgba(12, 14, 19, 0.82);
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                color: #e5e7eb;
+                pointer-events: none;
+                z-index: 3;
+            }
+            .ca-live-pill.rendering { color: #fbbf24; border-color: rgba(245, 158, 11, 0.45); }
+            .ca-live-pill.ready { color: #86efac; border-color: rgba(46, 204, 113, 0.5); }
+            .ca-live-pill.error { color: #fca5a5; border-color: rgba(239, 68, 68, 0.5); }
+            .ca-spinner {
+                width: 9px;
+                height: 9px;
+                border-radius: 50%;
+                border: 1.5px solid rgba(251, 191, 36, 0.35);
+                border-top-color: #fbbf24;
+                animation: ca-spin 0.8s linear infinite;
+            }
+            @keyframes ca-spin { to { transform: rotate(360deg); } }
+            .ca-live-controls {
+                display: none;
+                align-items: center;
+                gap: 6px;
+                flex-wrap: wrap;
+            }
+            .ca-live-controls.visible { display: flex; }
+            .ca-chip {
+                border: 1px solid #303746;
+                border-radius: 999px;
+                padding: 3px 9px;
+                font-size: 10.5px;
+                font-weight: 600;
+                cursor: pointer;
+                background: #232834;
+                color: #e5e7eb;
+            }
+            .ca-chip:hover:not(:disabled) { filter: brightness(1.14); }
+            .ca-chip:disabled { opacity: 0.42; cursor: not-allowed; }
+            .ca-chip.render {
+                background: #1e3a5f;
+                border-color: #4f8cff;
+                color: #dbeafe;
+                border-radius: 5px;
+            }
+            .ca-chip.on {
+                background: rgba(46, 204, 113, 0.18);
+                border-color: rgba(46, 204, 113, 0.55);
+                color: #86efac;
+            }
+            .ca-chip.view {
+                margin-left: auto;
             }
             .ca-empty {
                 position: absolute;
@@ -644,7 +791,14 @@ function createCameraAdjustWidget(node) {
             <canvas class="ca-gl-canvas" data-role="gl"></canvas>
             <canvas class="ca-gizmo-canvas" width="96" height="96" data-role="gizmo"></canvas>
             <div class="ca-anchor-dot" data-role="anchor-dot"></div>
+            <img class="ca-live-img" data-role="live-img" alt="" draggable="false">
+            <div class="ca-live-pill" data-role="live-pill"></div>
             <div class="ca-empty" data-role="empty">Run workflow to pause &amp; adjust camera angle</div>
+        </div>
+        <div class="ca-live-controls" data-role="live-controls">
+            <button class="ca-chip render" type="button" data-role="render-preview" title="Render one fast placeholder for the current camera and prompt">Render Preview</button>
+            <button class="ca-chip" type="button" data-role="auto-toggle" title="Auto: render a live preview after releasing the mouse or slider">Auto</button>
+            <button class="ca-chip view" type="button" data-role="view-toggle" style="display:none">3D Draft</button>
         </div>
         <div class="ca-sliders">
             <div class="ca-slider-row">
@@ -698,6 +852,12 @@ function createCameraAdjustWidget(node) {
     const playBtn = q("play");
     const skipBtn = q("skip");
     const resetBtn = q("reset");
+    const liveImg = q("live-img");
+    const livePill = q("live-pill");
+    const liveControls = q("live-controls");
+    const renderPreviewBtn = q("render-preview");
+    const autoToggleBtn = q("auto-toggle");
+    const viewToggleBtn = q("view-toggle");
 
     const state = {
         waiting: false,
@@ -717,6 +877,19 @@ function createCameraAdjustWidget(node) {
         scenePrompt: "",
         promptManuallyEdited: false,
         submitting: false,
+        // Option 3 live preview
+        canLivePreview: false,
+        liveMode: "Auto on Release",
+        autoLive: true,
+        previewSize: 384,
+        previewSteps: 3,
+        live: null,
+        liveView: "draft",
+        liveRendering: false,
+        liveError: "",
+        liveReqSeq: 0,
+        liveActiveReq: null,
+        liveInteracting: false,
     };
 
     // -----------------------------------------------------------------------
@@ -957,6 +1130,7 @@ function createCameraAdjustWidget(node) {
         const vh = Math.max(120, rect.height * dpr);
         renderFrame(vw, vh, false);
         drawOrbitGizmo(gizmoCanvas, state.yaw, state.pitch, state.zoom, state.hasDepth);
+        updateLiveChrome();
     }
 
     function captureCleanPreviewDataUrl() {
@@ -1017,6 +1191,254 @@ function createCameraAdjustWidget(node) {
         });
     }
 
+    // -----------------------------------------------------------------------
+    // Option 3: lazy on-release live preview
+    // -----------------------------------------------------------------------
+    let liveDebounceTimer = null;
+    let livePollTimer = null;
+
+    function currentCamera() {
+        return { yaw: state.yaw, pitch: state.pitch, zoom: state.zoom };
+    }
+
+    function cancelLiveDebounce() {
+        if (liveDebounceTimer !== null) {
+            clearTimeout(liveDebounceTimer);
+            liveDebounceTimer = null;
+        }
+    }
+
+    function stopLivePolling() {
+        if (livePollTimer !== null) {
+            clearInterval(livePollTimer);
+            livePollTimer = null;
+        }
+    }
+
+    function liveMatchesCurrent() {
+        return Boolean(state.live) && sameCamera(state.live, currentCamera()) && state.live.prompt === promptBox.value;
+    }
+
+    function updateLiveChrome() {
+        const avail = state.canLivePreview && state.waiting;
+        liveControls.classList.toggle("visible", avail);
+        if (!avail) {
+            liveImg.style.display = "none";
+            livePill.style.display = "none";
+            return;
+        }
+        renderPreviewBtn.disabled = state.submitting || !state.hasImage;
+        autoToggleBtn.classList.toggle("on", state.autoLive);
+        autoToggleBtn.textContent = state.autoLive ? "Auto: On" : "Auto: Off";
+        autoToggleBtn.title = state.autoLive
+            ? "Auto on release is on. Click to render only with the Render Preview button."
+            : "Manual mode: use Render Preview. Click to enable auto render on release.";
+
+        const hasLive = liveMatchesCurrent();
+        viewToggleBtn.style.display = hasLive ? "" : "none";
+        const showingLive = hasLive && state.liveView === "live" && !state.liveInteracting;
+        viewToggleBtn.textContent = showingLive ? "Showing: Live Preview" : "Showing: 3D Draft";
+        viewToggleBtn.title = showingLive ? "Click to compare with the 3D draft mesh" : "Click to show the rendered live preview";
+
+        liveImg.style.display = showingLive ? "block" : "none";
+        if (showingLive && liveImg.getAttribute("src") !== state.live.src) {
+            liveImg.setAttribute("src", state.live.src);
+        }
+
+        livePill.className = "ca-live-pill";
+        if (state.liveRendering) {
+            livePill.classList.add("rendering");
+            livePill.innerHTML = '<span class="ca-spinner"></span><span>Rendering preview...</span>';
+            livePill.style.display = "inline-flex";
+        } else if (state.liveError) {
+            livePill.classList.add("error");
+            livePill.textContent = state.liveError;
+            livePill.style.display = "inline-flex";
+        } else if (showingLive) {
+            livePill.classList.add("ready");
+            const w = state.live.width || state.previewSize;
+            const t = state.live.cached ? "Cached" : (Number(state.live.elapsed || 0).toFixed(1) + "s");
+            livePill.textContent = "Live Preview · " + w + "px · " + t;
+            livePill.style.display = "inline-flex";
+        } else {
+            livePill.style.display = "none";
+        }
+    }
+
+    function resetLivePreview() {
+        cancelLiveDebounce();
+        stopLivePolling();
+        state.live = null;
+        state.liveView = "draft";
+        state.liveRendering = false;
+        state.liveError = "";
+        state.liveActiveReq = null;
+        state.liveInteracting = false;
+        liveImg.removeAttribute("src");
+    }
+
+    // Called as soon as the user starts dragging / moving a slider: back to the 60 FPS mesh.
+    function beginLiveInteraction() {
+        if (!state.canLivePreview) return;
+        cancelLiveDebounce();
+        state.liveInteracting = true;
+        state.liveActiveReq = null; // any in-flight response becomes stale
+        state.liveRendering = false;
+        stopLivePolling();
+        if (state.liveView === "live") state.liveView = "draft";
+        updateLiveChrome();
+    }
+
+    function endLiveInteraction(scheduleAuto) {
+        if (!state.canLivePreview) return;
+        state.liveInteracting = false;
+        if (scheduleAuto && state.autoLive) scheduleLivePreview();
+        updateLiveChrome();
+    }
+
+    function scheduleLivePreview() {
+        if (!state.canLivePreview || !state.waiting || !state.autoLive) return;
+        cancelLiveDebounce();
+        liveDebounceTimer = setTimeout(() => {
+            liveDebounceTimer = null;
+            if (state.liveInteracting) return;
+            requestLivePreview();
+        }, LIVE_DEBOUNCE_MS);
+    }
+
+    function startLivePolling(reqId) {
+        stopLivePolling();
+        livePollTimer = setInterval(async () => {
+            if (!state.waiting || !state.liveActiveReq || state.liveActiveReq.id !== reqId) {
+                stopLivePolling();
+                return;
+            }
+            try {
+                const resp = await api.fetchApi("/camera_adjust/preview?node_id=" + encodeURIComponent(String(node.id)));
+                if (!resp.ok) return;
+                const data = await resp.json();
+                if (data && data.preview && String(data.preview.request_id) === String(reqId)) {
+                    handlePreviewReady(data.preview);
+                }
+            } catch {
+                // transient
+            }
+        }, LIVE_POLL_MS);
+    }
+
+    async function requestLivePreview() {
+        if (!state.canLivePreview || !state.waiting || !state.hasImage || state.submitting) return;
+        cancelLiveDebounce();
+        const cam = currentCamera();
+        const prompt = promptBox.value || "";
+        const neutral = isNeutralCamera(cam.yaw, cam.pitch, cam.zoom) && !state.promptManuallyEdited;
+        if (neutral) {
+            state.liveActiveReq = null;
+            state.liveRendering = false;
+            state.liveView = "draft";
+            stopLivePolling();
+            updateLiveChrome();
+            return;
+        }
+        if (state.live && sameCamera(state.live, cam) && state.live.prompt === prompt) {
+            state.liveView = "live";
+            state.liveRendering = false;
+            updateLiveChrome();
+            return;
+        }
+        const reqId = String(Date.now()) + "-" + String(++state.liveReqSeq);
+        state.liveActiveReq = { id: reqId, yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, prompt: prompt };
+        state.liveRendering = true;
+        state.liveError = "";
+        updateLiveChrome();
+        try {
+            const resp = await api.fetchApi("/camera_adjust/render_preview", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    node_id: String(node.id),
+                    request_id: reqId,
+                    yaw: cam.yaw,
+                    pitch: cam.pitch,
+                    zoom: cam.zoom,
+                    prompt: prompt,
+                    custom_edited: Boolean(state.promptManuallyEdited),
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!state.liveActiveReq || state.liveActiveReq.id !== reqId) return;
+            if (!resp.ok || data.status === "disabled" || data.status === "resumed" || data.status === "error") {
+                state.liveRendering = false;
+                state.liveActiveReq = null;
+                if (data.status === "disabled") state.canLivePreview = false;
+                else if (data.status !== "resumed") state.liveError = "Preview unavailable";
+                updateLiveChrome();
+                return;
+            }
+            if (data.status === "cached" || data.status === "original") {
+                handlePreviewReady(data);
+                return;
+            }
+            startLivePolling(reqId);
+        } catch (err) {
+            console.warn("[CameraAdjust] render_preview request failed:", err);
+            if (state.liveActiveReq && state.liveActiveReq.id === reqId) {
+                state.liveRendering = false;
+                state.liveActiveReq = null;
+                state.liveError = "Preview request failed";
+                updateLiveChrome();
+            }
+        }
+    }
+
+    function handlePreviewStatus(data) {
+        if (!data || !state.liveActiveReq) return;
+        if (String(data.request_id) !== String(state.liveActiveReq.id)) return;
+        if (data.status === "rendering") {
+            state.liveRendering = true;
+            updateLiveChrome();
+        }
+    }
+
+    function handlePreviewReady(data) {
+        if (!data || !state.waiting) return;
+        const active = state.liveActiveReq;
+        // Ignore stale responses: superseded request, user dragging again, or camera/prompt changed.
+        if (!active || String(data.request_id) !== String(active.id)) return;
+        if (state.liveInteracting) return;
+        if (!sameCamera(active, currentCamera()) || active.prompt !== (promptBox.value || "")) return;
+
+        stopLivePolling();
+        state.liveActiveReq = null;
+        state.liveRendering = false;
+
+        if (data.kind === "error") {
+            state.liveError = "Preview failed";
+            console.warn("[CameraAdjust] Live preview failed:", data.message);
+            updateLiveChrome();
+            return;
+        }
+        if (data.kind === "original" || !data.image_b64) {
+            state.liveView = "draft";
+            updateLiveChrome();
+            return;
+        }
+        state.live = {
+            src: data.image_b64,
+            yaw: active.yaw,
+            pitch: active.pitch,
+            zoom: active.zoom,
+            prompt: active.prompt,
+            elapsed: Number(data.elapsed) || 0,
+            cached: Boolean(data.cached),
+            width: Number(data.width) || state.previewSize,
+            height: Number(data.height) || 0,
+        };
+        state.liveError = "";
+        state.liveView = "live";
+        updateLiveChrome();
+    }
+
     async function applyWaitingPayload(data) {
         state.waiting = true;
         state.submitting = false;
@@ -1029,6 +1451,13 @@ function createCameraAdjustWidget(node) {
         state.yaw = typeof data.horizontal === "number" ? data.horizontal : 0;
         state.pitch = typeof data.vertical === "number" ? data.vertical : 0;
         state.zoom = typeof data.zoom === "number" ? data.zoom : 0;
+
+        resetLivePreview();
+        state.canLivePreview = Boolean(data.can_live_preview);
+        state.liveMode = typeof data.live_preview_mode === "string" ? data.live_preview_mode : "Auto on Release";
+        state.autoLive = state.liveMode === "Auto on Release";
+        state.previewSize = Number(data.preview_size) || 384;
+        state.previewSteps = Number(data.preview_steps) || 3;
 
         if (data.preview_image) {
             try {
@@ -1064,6 +1493,10 @@ function createCameraAdjustWidget(node) {
     function clearWaitingState() {
         state.waiting = false;
         state.submitting = false;
+        cancelLiveDebounce();
+        stopLivePolling();
+        state.liveRendering = false;
+        state.liveActiveReq = null;
         refreshAll();
     }
 
@@ -1076,7 +1509,14 @@ function createCameraAdjustWidget(node) {
             Math.abs(state.yaw) >= YAW_EPS ||
             Math.abs(state.pitch) >= PITCH_EPS ||
             Math.abs(state.zoom) >= ZOOM_EPS;
-        const previewB64 = (!skipped && isShifted) ? captureCleanPreviewDataUrl() : null;
+        cancelLiveDebounce();
+        let previewB64 = null;
+        if (!skipped && isShifted) {
+            // If the rendered live preview is currently shown, send it; otherwise capture the WebGL mesh.
+            const liveShown = state.canLivePreview && state.liveView === "live" && liveMatchesCurrent()
+                && liveImg.style.display !== "none";
+            previewB64 = liveShown ? state.live.src : captureCleanPreviewDataUrl();
+        }
 
         try {
             const resp = await api.fetchApi("/camera_adjust/resume", {
@@ -1114,23 +1554,53 @@ function createCameraAdjustWidget(node) {
     promptBox.addEventListener("input", () => {
         state.promptManuallyEdited = true;
         promptBox.classList.add("edited");
+        // Manual prompt edits are reflected in the live preview (sent with the request).
+        if (state.canLivePreview && state.waiting) {
+            if (state.liveView === "live") state.liveView = "draft";
+            state.liveActiveReq = null;
+            state.liveRendering = false;
+            stopLivePolling();
+            updateLiveChrome();
+            if (state.autoLive) scheduleLivePreview();
+        }
     });
 
     yawInput.addEventListener("input", () => {
+        beginLiveInteraction();
         state.yaw = parseFloat(yawInput.value) || 0;
         state.promptManuallyEdited = false;
         refreshAll();
     });
+    yawInput.addEventListener("change", () => {
+        endLiveInteraction(true);
+    });
+    yawInput.addEventListener("pointerdown", () => beginLiveInteraction());
+    yawInput.addEventListener("pointerup", () => endLiveInteraction(true));
+    yawInput.addEventListener("keyup", () => endLiveInteraction(true));
     pitchInput.addEventListener("input", () => {
+        beginLiveInteraction();
         state.pitch = parseFloat(pitchInput.value) || 0;
         state.promptManuallyEdited = false;
         refreshAll();
     });
+    pitchInput.addEventListener("change", () => {
+        endLiveInteraction(true);
+    });
+    pitchInput.addEventListener("pointerdown", () => beginLiveInteraction());
+    pitchInput.addEventListener("pointerup", () => endLiveInteraction(true));
+    pitchInput.addEventListener("keyup", () => endLiveInteraction(true));
     zoomInput.addEventListener("input", () => {
+        beginLiveInteraction();
         state.zoom = parseFloat(zoomInput.value) || 0;
         state.promptManuallyEdited = false;
         refreshAll();
     });
+    zoomInput.addEventListener("change", () => {
+        endLiveInteraction(true);
+    });
+    zoomInput.addEventListener("pointerdown", () => beginLiveInteraction());
+    zoomInput.addEventListener("pointerup", () => endLiveInteraction(true));
+    zoomInput.addEventListener("keyup", () => endLiveInteraction(true));
     depthInput.addEventListener("input", () => {
         state.depthStrength = parseFloat(depthInput.value) || 0;
         refreshAll();
@@ -1143,7 +1613,28 @@ function createCameraAdjustWidget(node) {
         state.pitch = 0;
         state.zoom = 0;
         state.promptManuallyEdited = false;
+        cancelLiveDebounce();
+        state.liveActiveReq = null;
+        state.liveRendering = false;
+        state.liveView = "draft";
+        state.liveInteracting = false;
+        stopLivePolling();
         refreshAll();
+    });
+
+    renderPreviewBtn.addEventListener("click", () => {
+        state.liveInteracting = false;
+        requestLivePreview();
+    });
+    autoToggleBtn.addEventListener("click", () => {
+        state.autoLive = !state.autoLive;
+        if (!state.autoLive) cancelLiveDebounce();
+        updateLiveChrome();
+    });
+    viewToggleBtn.addEventListener("click", () => {
+        if (!liveMatchesCurrent()) return;
+        state.liveView = state.liveView === "live" ? "draft" : "live";
+        updateLiveChrome();
     });
 
     // Mouse drag to orbit Yaw/Pitch
@@ -1156,6 +1647,7 @@ function createCameraAdjustWidget(node) {
     viewport.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
         dragging = true;
+        beginLiveInteraction();
         dragStartX = e.clientX;
         dragStartY = e.clientY;
         dragStartYaw = state.yaw;
@@ -1177,6 +1669,8 @@ function createCameraAdjustWidget(node) {
         if (!dragging) return;
         dragging = false;
         viewport.releasePointerCapture?.(e.pointerId);
+        if (e.type === "pointercancel") endLiveInteraction(false);
+        else endLiveInteraction(true);
     };
     viewport.addEventListener("pointerup", endDrag);
     viewport.addEventListener("pointercancel", endDrag);
@@ -1185,9 +1679,12 @@ function createCameraAdjustWidget(node) {
     viewport.addEventListener("wheel", (e) => {
         e.preventDefault();
         const delta = e.deltaY < 0 ? 4 : -4;
+        beginLiveInteraction();
         state.zoom = Math.max(-50, Math.min(50, state.zoom + delta));
         state.promptManuallyEdited = false;
         refreshAll();
+        // Wheel has no "release" event: treat 450 ms of no scrolling as the release.
+        endLiveInteraction(true);
     }, { passive: false });
 
     // Double-click resets orbit
@@ -1196,6 +1693,12 @@ function createCameraAdjustWidget(node) {
         state.pitch = 0;
         state.zoom = 0;
         state.promptManuallyEdited = false;
+        cancelLiveDebounce();
+        state.liveActiveReq = null;
+        state.liveRendering = false;
+        state.liveView = "draft";
+        state.liveInteracting = false;
+        stopLivePolling();
         refreshAll();
     });
 
@@ -1223,7 +1726,11 @@ function createCameraAdjustWidget(node) {
         applyWaitingPayload,
         clearWaitingState,
         refreshAll,
+        handlePreviewReady,
+        handlePreviewStatus,
         dispose() {
+            cancelLiveDebounce();
+            stopLivePolling();
             resizeObserver.disconnect();
         },
         async syncFromServer() {
@@ -1260,6 +1767,24 @@ app.registerExtension({
             const ctrl = findControllerByNodeId(data.node_id);
             if (ctrl) {
                 ctrl.applyWaitingPayload(data);
+            }
+        });
+
+        api.addEventListener("camera_adjust.preview_ready", (event) => {
+            const data = event.detail;
+            if (!data || data.node_id === undefined) return;
+            const ctrl = findControllerByNodeId(data.node_id);
+            if (ctrl && ctrl.handlePreviewReady) {
+                ctrl.handlePreviewReady(data);
+            }
+        });
+
+        api.addEventListener("camera_adjust.preview_status", (event) => {
+            const data = event.detail;
+            if (!data || data.node_id === undefined) return;
+            const ctrl = findControllerByNodeId(data.node_id);
+            if (ctrl && ctrl.handlePreviewStatus) {
+                ctrl.handlePreviewStatus(data);
             }
         });
 

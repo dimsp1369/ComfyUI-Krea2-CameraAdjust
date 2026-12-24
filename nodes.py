@@ -20,12 +20,14 @@ import base64
 import io
 import logging
 import threading
+import time
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import torch
 
 from .depth_utils import resolve_depth_map
+from . import prerender_utils
 
 logger = logging.getLogger("ComfyUI-CameraAdjust")
 
@@ -150,7 +152,12 @@ def _register_routes() -> bool:
                     "custom_prompt_edited": custom_prompt_edited,
                     "custom_prompt": custom_prompt,
                 }
+                state["resumed"] = True
+                state["pending_preview"] = None
                 state["event"].set()
+                wake = state.get("wake_event")
+                if wake is not None:
+                    wake.set()
 
             logger.info(
                 "[CameraAdjust] Resumed node %s (skipped=%s, yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, custom_edit=%s)",
@@ -176,8 +183,94 @@ def _register_routes() -> bool:
             payload["waiting"] = True
             return web.json_response(payload)
 
+
+    @routes.post("/camera_adjust/render_preview")
+    async def _render_preview(request):
+        """Queue ONE lazy live-preview render for a paused node (latest request wins).
+
+        The actual GPU work happens on the paused execution thread, never here.
+        """
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
+        try:
+            node_id = str(data.get("node_id", ""))
+            if not node_id:
+                return web.json_response({"status": "error", "message": "Missing node_id"}, status=400)
+            req = {
+                "request_id": str(data.get("request_id", "") or ""),
+                "yaw": _clamp(_to_float(data.get("yaw", data.get("horizontal", 0.0))), -180.0, 180.0),
+                "pitch": _clamp(_to_float(data.get("pitch", data.get("vertical", 0.0))), -60.0, 60.0),
+                "zoom": _clamp(_to_float(data.get("zoom", 0.0)), -50.0, 50.0),
+                "prompt": data.get("prompt") if isinstance(data.get("prompt"), str) else "",
+                "custom_edited": bool(data.get("custom_edited", False)),
+            }
+            with _state_lock:
+                state = _node_states.get(node_id)
+                if state is None:
+                    return web.json_response(
+                        {"status": "error", "message": f"No waiting node id={node_id}"}, status=404
+                    )
+                if state.get("resumed"):
+                    return web.json_response({"status": "resumed", "node_id": node_id})
+                if not state.get("can_live_preview"):
+                    return web.json_response({
+                        "status": "disabled",
+                        "node_id": node_id,
+                        "request_id": req["request_id"],
+                        "reason": state.get("live_preview_reason", "unavailable"),
+                    })
+
+                prompt = _effective_preview_prompt(state, req)
+                key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt)
+
+                cached = state["preview_cache"].get(key)
+                if cached is not None:
+                    payload = dict(cached)
+                    payload.update({"request_id": req["request_id"], "cached": True, "elapsed": 0.0})
+                    state["latest_preview"] = payload
+                    state["pending_preview"] = None
+                    return web.json_response(dict(payload, status="cached"))
+
+                if _is_neutral_preview_request(req):
+                    payload = _original_preview_payload(state, req)
+                    state["latest_preview"] = payload
+                    state["pending_preview"] = None
+                    return web.json_response(dict(payload, status="original"))
+
+                # Latest-wins slot: a newer request replaces an older queued one.
+                state["pending_preview"] = req
+                state["wake_event"].set()
+            return web.json_response({"status": "queued", "node_id": node_id, "request_id": req["request_id"]})
+        except Exception as exc:
+            logger.exception("[CameraAdjust] /camera_adjust/render_preview error: %s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    @routes.get("/camera_adjust/preview")
+    async def _preview(request):
+        """Polling fallback: latest live-preview payload for a paused node."""
+        node_id = str(request.query.get("node_id", ""))
+        with _state_lock:
+            state = _node_states.get(node_id)
+            if state is None:
+                return web.json_response({"waiting": False, "node_id": node_id, "preview": None})
+            latest = state.get("latest_preview")
+            pending = state.get("pending_preview")
+            return web.json_response({
+                "waiting": True,
+                "node_id": node_id,
+                "can_live_preview": bool(state.get("can_live_preview")),
+                "pending_request_id": pending.get("request_id") if pending else None,
+                "rendering_request_id": state.get("rendering_request_id"),
+                "preview": dict(latest) if latest else None,
+            })
+
     _routes_registered = True
-    logger.info("[CameraAdjust] Registered /camera_adjust/resume and /camera_adjust/state routes.")
+    logger.info(
+        "[CameraAdjust] Registered /camera_adjust/resume, /camera_adjust/state, "
+        "/camera_adjust/render_preview and /camera_adjust/preview routes."
+    )
     return True
 
 
@@ -262,6 +355,71 @@ def _b64_to_tensor(data_url: str, target_h: int, target_w: int) -> Optional[torc
 
 
 # ---------------------------------------------------------------------------
+# scene_prompt camera-conflict cleanup
+# ---------------------------------------------------------------------------
+import re
+
+# Framing / camera-angle phrases inside the original scene prompt that contradict a
+# newly requested camera move (e.g. "slightly low angle" vs "steep overhead").
+# Longest / most specific phrases first so partial phrases are not left behind.
+_CAMERA_CONFLICT_PATTERNS = [
+    r"(?:slightly|somewhat|a\s+bit|very|extremely|dramatic(?:ally)?|strongly)?\s*(?:low|high)[\s-]+angle(?:\s+(?:shot|view|perspective))?(?:\s+(?:looking|shot)\s+(?:up|down)(?:\s+(?:at|on|toward|towards)\s+(?:the\s+)?\w+)?)?",
+    r"(?:bird|bird's|bird\u2019s|birds)[\s-]*eye(?:'s|\u2019s)?[\s-]+(?:view|shot|perspective|angle)(?:\s+(?:looking\s+down|from\s+above))?",
+    r"(?:worm|worm's|worm\u2019s|worms)[\s-]*eye(?:'s|\u2019s)?[\s-]+(?:view|shot|perspective|angle)(?:\s+(?:looking\s+up|from\s+below))?",
+    r"(?:top[\s-]down|overhead|aerial)\s+(?:view|shot|perspective|angle)",
+    r"(?:eye[\s-]level)(?:\s+(?:view|shot|perspective|angle))?",
+    r"dutch[\s-]+(?:angle|tilt)",
+    r"(?:shot|view|seen|photographed|filmed|captured)\s+from\s+(?:below|above|underneath|beneath)",
+    r"from\s+(?:below|above|underneath|beneath)(?=\s*[,.;:]|\s*$)",
+    r"(?:extreme\s+|medium\s+)?close[\s-]?up(?:\s+(?:shot|view))?",
+    r"(?:extreme\s+|medium[\s-])?wide[\s-]+(?:shot|angle\s+shot|establishing\s+shot)",
+    r"(?:medium|long|establishing|full)\s+shot",
+    r"(?:macro|fisheye)\s+(?:shot|view|lens\s+shot)",
+]
+_CAMERA_CONFLICT_RE = re.compile(
+    r"(?<![\w-])(?:(?:a|an|the)\s+)?(?:" + "|".join("(?:" + p + ")" for p in _CAMERA_CONFLICT_PATTERNS) + r")(?![\w-])",
+    re.IGNORECASE,
+)
+
+LONG_SCENE_PROMPT_WORDS = 80
+
+
+def strip_camera_conflicts(scene_prompt: str) -> str:
+    """Remove framing / camera-angle phrases from a scene prompt.
+
+    Keeps subject, clothing, environment, lighting and style text intact. Cleans up
+    leftover commas, doubled spaces and empty punctuation left by the removal.
+    """
+    text = scene_prompt if isinstance(scene_prompt, str) else ""
+    if not text.strip():
+        return ""
+    out_lines = []
+    for line in text.split("\n"):
+        cleaned = _CAMERA_CONFLICT_RE.sub("", line)
+        if cleaned == line:
+            out_lines.append(line)
+            continue
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        cleaned = re.sub(r",(?:\s*,)+", ",", cleaned)
+        cleaned = re.sub(r"\s+,", ",", cleaned)
+        cleaned = re.sub(r",\s*([.;:!?])", r"\1", cleaned)
+        cleaned = re.sub(r"([.;:!?])\s*,", r"\1", cleaned)
+        cleaned = re.sub(r"^\s*[,;:]\s*", "", cleaned)
+        cleaned = re.sub(r"\s*[,;]\s*$", "", cleaned)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+        # Drop a line that became empty, but keep section headers like "Shot description:".
+        if cleaned or not line.strip():
+            out_lines.append(cleaned)
+    result = "\n".join(out_lines)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result.strip()
+
+
+def _word_count(text: str) -> int:
+    return len(re.findall(r"\S+", text or ""))
+
+
+# ---------------------------------------------------------------------------
 # Universal natural photographic camera prompt builder (zero raw degrees)
 # ---------------------------------------------------------------------------
 def _normalize_prompt_style(prompt_style: str) -> str:
@@ -312,7 +470,9 @@ def build_camera_prompt(
     h_abs = abs(h)
     v_abs = abs(v)
     z_abs = abs(z)
-    sp = (scene_prompt or "").strip()
+    sp_original = (scene_prompt or "").strip()
+    # Drop framing / angle phrases that would contradict the requested camera move.
+    sp = strip_camera_conflicts(sp_original) if sp_original else ""
 
     clauses = []
 
@@ -372,7 +532,8 @@ def build_camera_prompt(
 
     # Neutral camera -> return original scene prompt as-is (or "")
     if not clauses:
-        return sp
+        # Neutral camera: keep the original scene prompt untouched.
+        return sp_original
 
     joined = _join_clauses(clauses)
     action = joined[0].upper() + joined[1:]
@@ -390,10 +551,209 @@ def build_camera_prompt(
             f"{action}{anchor_note}. "
             "Keep the exact same subject, environment, lighting, colors, and visual style from the reference image."
         )
-        return f"{base} Preserve these scene details: {sp}" if sp else base
+        merged = f"{base} Preserve these scene details: {sp}" if sp else base
+    else:
+        base = f"{action}{anchor_note}"
+        merged = f"{base}. Preserve: {sp}" if sp else base
 
-    base = f"{action}{anchor_note}"
-    return f"{base}. Preserve: {sp}" if sp else base
+    # Long scene prompts dilute the camera instruction; repeat it briefly at the very end.
+    if sp and _word_count(sp) > LONG_SCENE_PROMPT_WORDS:
+        merged = f"{merged.rstrip()} Final camera instruction: {action}{anchor_note}."
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Option 3: lazy on-release live preview helpers
+# ---------------------------------------------------------------------------
+PAUSE_POLL_SECONDS = 0.5
+PREVIEW_CACHE_STEP = 3.0
+PREVIEW_NEUTRAL_EPS = 5.0
+PREVIEW_CACHE_MAX_ENTRIES = 64
+
+
+def _to_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _preview_cache_key(yaw: float, pitch: float, zoom: float, prompt: str) -> Tuple[float, float, float, str]:
+    """Quantize camera to 3-degree / 3-percent bins so tiny jitters reuse a cached preview."""
+    q = lambda x: float(round(float(x) / PREVIEW_CACHE_STEP) * PREVIEW_CACHE_STEP)
+    return (q(yaw), q(pitch), q(zoom), (prompt or "").strip())
+
+
+def _effective_preview_prompt(state: Dict[str, Any], req: Dict[str, Any]) -> str:
+    """Prompt used for the live preview: the prompt box text, or the auto-built prompt if empty."""
+    prompt = req.get("prompt")
+    if isinstance(prompt, str) and prompt.strip():
+        return prompt.strip()
+    return build_camera_prompt(
+        horizontal=req["yaw"],
+        vertical=req["pitch"],
+        zoom=req["zoom"],
+        anchor_x=0.5,
+        anchor_y=0.5,
+        prompt_style=state.get("prompt_style", "Universal Edit (Preserve Scene)"),
+        scene_prompt=state.get("scene_prompt", ""),
+    ).strip()
+
+
+def _is_neutral_preview_request(req: Dict[str, Any]) -> bool:
+    """Neutral camera with an unedited prompt -> the original draft is the right preview."""
+    if req.get("custom_edited"):
+        return False
+    return (
+        abs(req["yaw"]) < PREVIEW_NEUTRAL_EPS
+        and abs(req["pitch"]) < PREVIEW_NEUTRAL_EPS
+        and abs(req["zoom"]) < PREVIEW_NEUTRAL_EPS
+    )
+
+
+def _original_preview_payload(state: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "node_id": state.get("node_id"),
+        "request_id": req.get("request_id", ""),
+        "kind": "original",
+        "image_b64": "",
+        "yaw": req["yaw"],
+        "pitch": req["pitch"],
+        "zoom": req["zoom"],
+        "elapsed": 0.0,
+        "cached": False,
+        "width": int(state.get("width", 0) or 0),
+        "height": int(state.get("height", 0) or 0),
+    }
+
+
+def _cache_put(cache: Dict[Any, Dict[str, Any]], key: Any, payload: Dict[str, Any]) -> None:
+    cache[key] = payload
+    while len(cache) > PREVIEW_CACHE_MAX_ENTRIES:
+        oldest = next(iter(cache))
+        cache.pop(oldest, None)
+
+
+def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None:
+    """Run on the paused execution thread: render (or reuse) one live preview and push it."""
+    node_id = state.get("node_id")
+    request_id = req.get("request_id", "")
+    prompt = _effective_preview_prompt(state, req)
+    key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt)
+
+    with _state_lock:
+        cached = state["preview_cache"].get(key)
+    if cached is not None:
+        payload = dict(cached)
+        payload.update({"request_id": request_id, "cached": True, "elapsed": 0.0})
+    elif _is_neutral_preview_request(req):
+        payload = _original_preview_payload(state, req)
+    else:
+        ctx = state.get("live_ctx") or {}
+        _send_ws_event("camera_adjust.preview_status", {
+            "node_id": node_id,
+            "request_id": request_id,
+            "status": "rendering",
+            "yaw": req["yaw"],
+            "pitch": req["pitch"],
+            "zoom": req["zoom"],
+        })
+        with _state_lock:
+            state["rendering_request_id"] = request_id
+        try:
+            out = prerender_utils.render_single_preview(
+                model=ctx.get("model"),
+                clip=ctx.get("clip"),
+                vae=ctx.get("vae"),
+                negative=ctx.get("negative"),
+                draft_image=ctx.get("image"),
+                prompt=prompt,
+                preview_size=int(state.get("preview_size", prerender_utils.DEFAULT_PREVIEW_SIZE)),
+                preview_steps=int(state.get("preview_steps", prerender_utils.DEFAULT_PREVIEW_STEPS)),
+                seed=prerender_utils.PREVIEW_SEED,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            with _state_lock:
+                state["rendering_request_id"] = None
+            if prerender_utils.is_interrupt(exc):
+                raise
+            logger.warning("[CameraAdjust] Live preview render failed for node %s: %s: %s", node_id, exc.__class__.__name__, exc)
+            prerender_utils.soft_empty_cache()
+            payload = {
+                "node_id": node_id,
+                "request_id": request_id,
+                "kind": "error",
+                "message": f"{exc.__class__.__name__}: {exc}",
+                "image_b64": "",
+                "yaw": req["yaw"],
+                "pitch": req["pitch"],
+                "zoom": req["zoom"],
+                "elapsed": 0.0,
+                "cached": False,
+            }
+            with _state_lock:
+                state["latest_preview"] = payload
+            _send_ws_event("camera_adjust.preview_ready", payload)
+            return
+        with _state_lock:
+            state["rendering_request_id"] = None
+
+        image_b64 = _tensor_to_b64(out["image"], max_px=max(int(out["width"]), int(out["height"])), quality=90)
+        payload = {
+            "node_id": node_id,
+            "request_id": request_id,
+            "kind": "render",
+            "image_b64": image_b64,
+            "yaw": req["yaw"],
+            "pitch": req["pitch"],
+            "zoom": req["zoom"],
+            "elapsed": round(float(out["elapsed"]), 2),
+            "cached": False,
+            "width": int(out["width"]),
+            "height": int(out["height"]),
+            "steps": int(out.get("steps", 0)),
+            "method": out.get("method", ""),
+        }
+        stored = dict(payload)
+        with _state_lock:
+            _cache_put(state["preview_cache"], key, stored)
+        prerender_utils.soft_empty_cache()
+
+    with _state_lock:
+        state["latest_preview"] = payload
+    _send_ws_event("camera_adjust.preview_ready", payload)
+
+
+def _wait_for_user(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Pause loop on the execution thread.
+
+    Wakes every PAUSE_POLL_SECONDS (or immediately via wake_event) to honour ComfyUI
+    Cancel, Play/Skip, and queued live-preview requests. All preview rendering runs
+    here, on the execution thread, so it can never race other GPU work.
+    """
+    wake: threading.Event = state["wake_event"]
+    while True:
+        wake.wait(timeout=PAUSE_POLL_SECONDS)
+        wake.clear()
+        _raise_if_interrupted()
+
+        if state.get("resumed"):
+            break
+
+        with _state_lock:
+            req = state.get("pending_preview")
+            state["pending_preview"] = None
+        if req is None or not state.get("can_live_preview"):
+            continue
+
+        _process_preview_request(state, req)
+
+        # If Play/Skip was pressed during the 2-3 s render, continue to Pass 2 immediately.
+        _raise_if_interrupted()
+        if state.get("resumed"):
+            break
+
+    return state.get("result") or {}
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +772,7 @@ class InteractiveCameraAdjust:
         "Universal Edit (Preserve Scene)",
         "Camera Only (Short)",
     ]
+    LIVE_PREVIEW_MODES = list(prerender_utils.LIVE_PREVIEW_MODES)
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -421,6 +782,15 @@ class InteractiveCameraAdjust:
                 "pause_mode": (cls.PAUSE_MODES, {"default": "Always Pause"}),
                 "depth_mode": (cls.DEPTH_MODES, {"default": "Auto (Depth Anything V2 Small)"}),
                 "prompt_style": (cls.PROMPT_STYLES, {"default": "Universal Edit (Preserve Scene)"}),
+                "live_preview": (
+                    cls.LIVE_PREVIEW_MODES,
+                    {
+                        "default": prerender_utils.LIVE_AUTO,
+                        "tooltip": "Option 3: after releasing the mouse/slider, render ONE fast placeholder of the current camera into the preview. Needs model, clip and vae connected; otherwise behaves like v1.2.",
+                    },
+                ),
+                "preview_steps": ("INT", {"default": 3, "min": 2, "max": 10, "step": 1, "tooltip": "Sampling steps for the fast live preview placeholder."}),
+                "preview_size": ("INT", {"default": 384, "min": 256, "max": 768, "step": 64, "tooltip": "Longest side (px) of the live preview placeholder."}),
             },
             "optional": {
                 "depth_map": ("IMAGE",),
@@ -431,6 +801,10 @@ class InteractiveCameraAdjust:
                         "tooltip": "Optional original scene prompt to preserve style and details in Pass 2.",
                     },
                 ),
+                "model": ("MODEL", {"tooltip": "Pass 1 model (Krea 2). Needed for the live preview."}),
+                "clip": ("CLIP", {"tooltip": "CLIP loaded with type krea2. Needed for the live preview."}),
+                "vae": ("VAE", {"tooltip": "VAE used by Pass 1. Needed for the live preview."}),
+                "negative": ("CONDITIONING", {"tooltip": "Optional negative conditioning for live previews. If omitted, an empty prompt is encoded."}),
             },
             "hidden": {
                 "node_id": "UNIQUE_ID",
@@ -461,8 +835,15 @@ class InteractiveCameraAdjust:
         pause_mode: str = "Always Pause",
         depth_mode: str = "Auto (Depth Anything V2 Small)",
         prompt_style: str = "Universal Edit (Preserve Scene)",
+        live_preview: str = prerender_utils.LIVE_AUTO,
+        preview_steps: int = prerender_utils.DEFAULT_PREVIEW_STEPS,
+        preview_size: int = prerender_utils.DEFAULT_PREVIEW_SIZE,
         depth_map: Optional[torch.Tensor] = None,
         scene_prompt: str = "",
+        model=None,
+        clip=None,
+        vae=None,
+        negative=None,
         node_id: str = "0",
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, str, int]:
         node_id = str(node_id)
@@ -491,6 +872,24 @@ class InteractiveCameraAdjust:
         has_depth = resolved_depth is not None
         depth_out = resolved_depth if has_depth else zero_depth
 
+        # Option 3 live preview availability (no rendering happens before the pause opens).
+        live_mode = prerender_utils.normalize_live_mode(live_preview)
+        missing = [n for n, v in (("model", model), ("clip", clip), ("vae", vae)) if v is None]
+        if live_mode == prerender_utils.LIVE_OFF:
+            can_live_preview, live_reason = False, "off"
+        elif missing:
+            can_live_preview, live_reason = False, "missing " + "/".join(missing)
+        else:
+            can_live_preview, live_reason = True, ""
+        try:
+            preview_steps = int(max(2, min(10, int(preview_steps))))
+        except (TypeError, ValueError):
+            preview_steps = prerender_utils.DEFAULT_PREVIEW_STEPS
+        try:
+            preview_size = int(max(256, min(768, int(preview_size))))
+        except (TypeError, ValueError):
+            preview_size = prerender_utils.DEFAULT_PREVIEW_SIZE
+
         # Prepare frontend payloads
         preview_data_uri = _tensor_to_b64(image, max_px=800)
         depth_data_uri = _depth_to_b64(resolved_depth, max_px=512) if has_depth else ""
@@ -510,28 +909,56 @@ class InteractiveCameraAdjust:
             "horizontal": 0.0,
             "vertical": 0.0,
             "zoom": 0.0,
+            "can_live_preview": can_live_preview,
+            "live_preview_mode": live_mode,
+            "live_preview_reason": live_reason,
+            "preview_size": preview_size,
+            "preview_steps": preview_steps,
         }
 
         event = threading.Event()
         state: Dict[str, Any] = {
             "event": event,
+            "wake_event": event,
             "payload": payload,
             "result": None,
+            "resumed": False,
+            "node_id": node_id,
+            "prompt_style": prompt_style,
+            "scene_prompt": scene_prompt,
+            "width": target_w,
+            "height": target_h,
+            "can_live_preview": can_live_preview,
+            "live_preview_reason": live_reason,
+            "preview_size": preview_size,
+            "preview_steps": preview_steps,
+            "pending_preview": None,
+            "rendering_request_id": None,
+            "latest_preview": None,
+            "preview_cache": {},
+            "live_ctx": {
+                "model": model,
+                "clip": clip,
+                "vae": vae,
+                "negative": negative,
+                "image": image,
+            } if can_live_preview else None,
         }
 
         with _state_lock:
             _node_states[node_id] = state
 
         logger.info(
-            "[CameraAdjust] Node %s waiting for user input (depth=%s, %dx%d)…",
+            "[CameraAdjust] Node %s waiting for user input (depth=%s, %dx%d, live_preview=%s%s)…",
             node_id, depth_source, target_w, target_h,
+            "on" if can_live_preview else "off",
+            f"/{live_mode}" if can_live_preview else (f" ({live_reason})" if live_reason else ""),
         )
+        # Open the widget immediately: zero upfront pre-rendering.
         _send_ws_event("camera_adjust.waiting", payload)
 
         try:
-            while not event.wait(timeout=0.1):
-                _raise_if_interrupted()
-            result = state.get("result") or {}
+            result = _wait_for_user(state)
         finally:
             with _state_lock:
                 if _node_states.get(node_id) is state:
