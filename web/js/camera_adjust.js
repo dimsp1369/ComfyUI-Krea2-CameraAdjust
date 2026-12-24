@@ -1,0 +1,1328 @@
+/**
+ * ComfyUI-CameraAdjust — Pure self-contained WebGL 3D/2.5D interactive camera widget.
+ * Zero external libraries. Works completely offline inside any ComfyUI installation.
+ */
+
+import { app } from "../../../scripts/app.js";
+import { api } from "../../../scripts/api.js";
+
+const NODE_TYPE = "InteractiveCameraAdjust";
+const GRID_SEGMENTS = 160; // 161 x 161 = 25,921 vertices (fits in Uint16Array)
+const YAW_EPS = 10.0;
+const PITCH_EPS = 8.0;
+const ZOOM_EPS = 8.0;
+
+// ---------------------------------------------------------------------------
+// Minimal 4x4 matrix helpers (column-major Float32Array for WebGL)
+// ---------------------------------------------------------------------------
+function mat4Identity() {
+    const m = new Float32Array(16);
+    m[0] = 1; m[5] = 1; m[10] = 1; m[15] = 1;
+    return m;
+}
+
+function mat4Multiply(a, b) {
+    const out = new Float32Array(16);
+    for (let col = 0; col < 4; col++) {
+        const b0 = b[col * 4];
+        const b1 = b[col * 4 + 1];
+        const b2 = b[col * 4 + 2];
+        const b3 = b[col * 4 + 3];
+        out[col * 4]     = a[0] * b0 + a[4] * b1 + a[8]  * b2 + a[12] * b3;
+        out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9]  * b2 + a[13] * b3;
+        out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+        out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    return out;
+}
+
+function mat4Perspective(fovRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovRad * 0.5);
+    const nf = 1.0 / (near - far);
+    const m = new Float32Array(16);
+    m[0] = f / aspect;
+    m[5] = f;
+    m[10] = (far + near) * nf;
+    m[11] = -1.0;
+    m[14] = 2.0 * far * near * nf;
+    return m;
+}
+
+function mat4Translate(x, y, z) {
+    const m = mat4Identity();
+    m[12] = x; m[13] = y; m[14] = z;
+    return m;
+}
+
+function mat4RotateX(rad) {
+    const c = Math.cos(rad), s = Math.sin(rad);
+    const m = mat4Identity();
+    m[5] = c; m[6] = s;
+    m[9] = -s; m[10] = c;
+    return m;
+}
+
+function mat4RotateY(rad) {
+    const c = Math.cos(rad), s = Math.sin(rad);
+    const m = mat4Identity();
+    m[0] = c; m[2] = -s;
+    m[8] = s; m[10] = c;
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// Prompt builder mirror (live preview matching nodes.py build_camera_prompt)
+// ---------------------------------------------------------------------------
+function getYawZoneInfo(yawDeg) {
+    const a = Math.abs(yawDeg);
+    const s = yawDeg > 0 ? "R" : "L";
+    if (a >= 155) return { label: "Opposite", isRear: true };
+    if (a >= 115) return { label: `Wrap ${s}`, isRear: true };
+    if (a >= 70) return { label: `Quarter ${s}`, isRear: false };
+    if (a >= 35) return { label: `Angle ${s}`, isRear: false };
+    if (a >= 10) return { label: `Slight ${s}`, isRear: false };
+    return { label: "Center", isRear: false };
+}
+
+function joinClauses(clauses) {
+    if (clauses.length === 1) return clauses[0];
+    if (clauses.length === 2) return `${clauses[0]} and ${clauses[1]}`;
+    return `${clauses.slice(0, -1).join(", ")}, and ${clauses[clauses.length - 1]}`;
+}
+
+function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, scenePrompt = "") {
+    const hc = Math.max(-180, Math.min(180, Number(h) || 0));
+    const vc = Math.max(-60, Math.min(60, Number(v) || 0));
+    const zc = Math.max(-50, Math.min(50, Number(z) || 0));
+    const hAbs = Math.abs(hc);
+    const vAbs = Math.abs(vc);
+    const zAbs = Math.abs(zc);
+    const sp = String(scenePrompt || "").trim();
+
+    const clauses = [];
+
+    if (hAbs >= YAW_EPS) {
+        const side = hc > 0 ? "right" : "left";
+        if (hAbs >= 155) {
+            clauses.push("move the camera to the opposite side of the scene, looking back from behind the current viewpoint");
+        } else if (hAbs >= 115) {
+            clauses.push(`orbit the camera far around to the ${side} and behind the current viewpoint, looking back toward the scene`);
+        } else if (hAbs >= 70) {
+            clauses.push(`orbit the camera a quarter turn to the ${side} around the subject`);
+        } else if (hAbs >= 35) {
+            clauses.push(`move the camera to the ${side} around the scene for a more angled viewpoint`);
+        } else {
+            clauses.push(`move the camera slightly to the ${side} around the scene`);
+        }
+    }
+
+    if (vAbs >= PITCH_EPS) {
+        if (vc > 0) {
+            if (vAbs >= 42) clauses.push("raise the camera to a steep overhead bird's-eye view looking down");
+            else if (vAbs >= 22) clauses.push("raise the camera to a high-angle viewpoint looking down from above");
+            else clauses.push("raise the camera to a slightly higher angle looking down");
+        } else {
+            if (vAbs >= 42) clauses.push("drop the camera to a dramatic ground-level worm's-eye view looking up");
+            else if (vAbs >= 22) clauses.push("lower the camera to a low-angle viewpoint looking upward");
+            else clauses.push("lower the camera to a slightly lower angle looking up");
+        }
+    }
+
+    if (zAbs >= ZOOM_EPS) {
+        if (zc > 0) {
+            if (zAbs >= 25) clauses.push("zoom in close for a tight close-up shot");
+            else clauses.push("move the camera closer for a tighter medium close-up");
+        } else {
+            if (zAbs >= 25) clauses.push("pull the camera far back for a wide establishing shot");
+            else clauses.push("pull the camera back for a wider medium-wide shot");
+        }
+    }
+
+    if (clauses.length === 0) {
+        return sp;
+    }
+
+    const joined = joinClauses(clauses);
+    const action = joined.charAt(0).toUpperCase() + joined.slice(1);
+
+    let anchorNote = "";
+    if (Math.abs(anchorX - 0.5) >= 0.08 || Math.abs(anchorY - 0.5) >= 0.08) {
+        const hPos = anchorX < 0.42 ? "left" : (anchorX > 0.58 ? "right" : "center");
+        const vPos = anchorY < 0.42 ? "upper" : (anchorY > 0.58 ? "lower" : "middle");
+        anchorNote = `, pivoting around the ${vPos}-${hPos} area of the frame`;
+    }
+
+    const s = String(promptStyle || "").trim().toLowerCase();
+    const isShort = s === "short" || s === "camera" || s === "camera only" || s === "camera only (short)" || s === "short camera only";
+    if (isShort) {
+        const base = `${action}${anchorNote}`;
+        return sp ? `${base}. Preserve: ${sp}` : base;
+    }
+    const base = `${action}${anchorNote}. Keep the exact same subject, environment, lighting, colors, and visual style from the reference image.`;
+    return sp ? `${base} Preserve these scene details: ${sp}` : base;
+}
+
+// ---------------------------------------------------------------------------
+// WebGL Shader Sources
+// ---------------------------------------------------------------------------
+const VERTEX_SHADER_SRC = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+attribute vec2 a_uv;
+
+uniform mat4 u_mvp;
+uniform sampler2D u_depthTex;
+uniform float u_hasDepth;
+uniform float u_depthStrength;
+uniform float u_pivotDepth;
+uniform float u_planeW;
+uniform float u_planeH;
+uniform vec2 u_anchor;
+
+varying vec2 v_uv;
+varying float v_depth;
+
+void main() {
+    v_uv = a_uv;
+    float d = u_hasDepth > 0.5 ? texture2D(u_depthTex, a_uv).r : 0.0;
+    v_depth = d;
+
+    float x = (a_uv.x - 0.5) * u_planeW;
+    float y = (0.5 - a_uv.y) * u_planeH;
+    float z = u_hasDepth > 0.5 ? (d - u_pivotDepth) * u_depthStrength : 0.0;
+
+    // Shift geometry so the focal anchor sits cleanly at the local origin (0, 0, 0)
+    float ax = (u_anchor.x - 0.5) * u_planeW;
+    float ay = (0.5 - u_anchor.y) * u_planeH;
+
+    gl_Position = u_mvp * vec4(x - ax, y - ay, z, 1.0);
+}
+`;
+
+const FRAGMENT_SHADER_SRC = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+uniform sampler2D u_colorTex;
+uniform float u_hasImage;
+uniform float u_hasDepth;
+uniform float u_depthStrength;
+uniform sampler2D u_depthTex;
+uniform vec2 u_texelSize;
+
+varying vec2 v_uv;
+varying float v_depth;
+
+void main() {
+    if (u_hasImage < 0.5) {
+        gl_FragColor = vec4(0.11, 0.12, 0.16, 1.0);
+        return;
+    }
+
+    vec4 col = texture2D(u_colorTex, clamp(v_uv, 0.0, 1.0));
+
+    // Gentle edge fade only when extreme 3D depth relief stretches a cliff triangle
+    if (u_hasDepth > 0.5 && u_depthStrength > 0.01) {
+        float dL = texture2D(u_depthTex, clamp(v_uv - vec2(u_texelSize.x, 0.0), 0.0, 1.0)).r;
+        float dR = texture2D(u_depthTex, clamp(v_uv + vec2(u_texelSize.x, 0.0), 0.0, 1.0)).r;
+        float dU = texture2D(u_depthTex, clamp(v_uv - vec2(0.0, u_texelSize.y), 0.0, 1.0)).r;
+        float dD = texture2D(u_depthTex, clamp(v_uv + vec2(0.0, u_texelSize.y), 0.0, 1.0)).r;
+        float grad = max(abs(dR - dL), abs(dD - dU));
+        float stretch = smoothstep(0.16, 0.42, grad * u_depthStrength * 2.2);
+        vec3 bg = vec3(0.07, 0.08, 0.10);
+        col.rgb = mix(col.rgb, bg, stretch * 0.45);
+    }
+
+    gl_FragColor = vec4(col.rgb, 1.0);
+}
+`;
+
+function compileShader(gl, type, src) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, src);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        const log = gl.getShaderInfoLog(shader);
+        gl.deleteShader(shader);
+        throw new Error("WebGL shader error: " + log);
+    }
+    return shader;
+}
+
+function createProgram(gl, vsSrc, fsSrc) {
+    const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        const log = gl.getProgramInfoLog(prog);
+        gl.deleteProgram(prog);
+        throw new Error("WebGL program link error: " + log);
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return prog;
+}
+
+// ---------------------------------------------------------------------------
+// 3D Camera Orbit Gizmo Overlay (drawn on separate 2D canvas so capture stays pure)
+// ---------------------------------------------------------------------------
+function drawOrbitGizmo(canvas, yawDeg, pitchDeg, zoomPct, hasDepth) {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const r = Math.min(w, h) * 0.36;
+
+    // Subtle dark pill background
+    ctx.save();
+    ctx.fillStyle = "rgba(12, 14, 19, 0.72)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r + 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    const yaw = (yawDeg * Math.PI) / 180;
+    const pitch = (pitchDeg * Math.PI) / 180;
+
+    // Fixed mini-view angle for readability of the gizmo itself
+    const project = (px, py, pz) => {
+        const tilt = 0.32;
+        const y1 = py * Math.cos(tilt) - pz * Math.sin(tilt);
+        const z1 = py * Math.sin(tilt) + pz * Math.cos(tilt);
+        const scale = 2.6 / (2.6 - z1 * 0.45);
+        return { x: cx + px * r * scale, y: cy - y1 * r * scale, z: z1 };
+    };
+
+    // Draw equator ring
+    ctx.beginPath();
+    for (let i = 0; i <= 40; i++) {
+        const a = (i / 40) * Math.PI * 2;
+        const p = project(Math.sin(a), 0, Math.cos(a));
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+    }
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.32)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Draw vertical meridian ring
+    ctx.beginPath();
+    for (let i = 0; i <= 40; i++) {
+        const a = (i / 40) * Math.PI * 2;
+        const p = project(0, Math.sin(a), Math.cos(a));
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+    }
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.stroke();
+
+    // Draw center anchor point
+    const origin = project(0, 0, 0);
+    ctx.fillStyle = hasDepth ? "#38bdf8" : "#94a3b8";
+    ctx.beginPath();
+    ctx.arc(origin.x, origin.y, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Camera position on orbit sphere (zoom scales radius visually)
+    const camRad = 1.0 - zoomPct * 0.0045;
+    const camX = Math.sin(yaw) * Math.cos(pitch) * camRad;
+    const camY = Math.sin(pitch) * camRad;
+    const camZ = Math.cos(yaw) * Math.cos(pitch) * camRad;
+    const camP = project(camX, camY, camZ);
+
+    // Line from camera to center anchor
+    ctx.beginPath();
+    ctx.moveTo(origin.x, origin.y);
+    ctx.lineTo(camP.x, camP.y);
+    ctx.strokeStyle = "#4f8cff";
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // Camera eye dot
+    ctx.fillStyle = "#f8fafc";
+    ctx.strokeStyle = "#4f8cff";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(camP.x, camP.y, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Axis ticks
+    ctx.fillStyle = "rgba(226, 232, 240, 0.72)";
+    ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("L", cx - r - 6, cy + 3);
+    ctx.fillText("R", cx + r + 6, cy + 3);
+    ctx.fillText("H", cx, cy - r - 4);
+    ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
+// Per-node interactive widget controller
+// ---------------------------------------------------------------------------
+const nodeControllers = new Set();
+
+function findControllerByNodeId(nodeId) {
+    const target = String(nodeId);
+    for (const ctrl of nodeControllers) {
+        if (String(ctrl.node?.id) === target) {
+            return ctrl;
+        }
+    }
+    return null;
+}
+
+function getPromptStyleFromNode(node, fallbackStyle) {
+    const w = node.widgets?.find((x) => x.name === "prompt_style");
+    return w ? String(w.value) : (fallbackStyle || "Universal Edit (Preserve Scene)");
+}
+
+function getScenePromptFromNode(node, payloadScenePrompt) {
+    if (typeof payloadScenePrompt === "string" && payloadScenePrompt.trim().length > 0) {
+        return payloadScenePrompt;
+    }
+    const w = node?.widgets?.find((x) => x.name === "scene_prompt");
+    return w && typeof w.value === "string" ? w.value : "";
+}
+
+function createCameraAdjustWidget(node) {
+    const styleId = "camera-adjust-styles-v1";
+    if (!document.getElementById(styleId)) {
+        const styleEl = document.createElement("style");
+        styleEl.id = styleId;
+        styleEl.textContent = `
+            .ca-root {
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+                padding: 8px;
+                background: #14171d;
+                border: 1px solid #2b303c;
+                border-radius: 8px;
+                color: #e5e7eb;
+                font-family: Inter, system-ui, -apple-system, sans-serif;
+                font-size: 11px;
+                box-sizing: border-box;
+                width: 100%;
+                height: 100%;
+                user-select: none;
+            }
+            .ca-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 6px;
+            }
+            .ca-badges {
+                display: flex;
+                align-items: center;
+                gap: 5px;
+                flex-wrap: wrap;
+            }
+            .ca-badge {
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                padding: 2px 7px;
+                border-radius: 999px;
+                font-size: 10px;
+                font-weight: 600;
+                letter-spacing: 0.02em;
+                background: #222631;
+                color: #9ca3af;
+                border: 1px solid #323846;
+            }
+            .ca-badge.waiting {
+                background: rgba(245, 158, 11, 0.16);
+                color: #fbbf24;
+                border-color: rgba(245, 158, 11, 0.45);
+            }
+            .ca-badge.depth3d {
+                background: rgba(56, 189, 248, 0.15);
+                color: #38bdf8;
+                border-color: rgba(56, 189, 248, 0.4);
+            }
+            .ca-badge.mode25d {
+                background: rgba(148, 163, 184, 0.12);
+                color: #cbd5e1;
+                border-color: rgba(148, 163, 184, 0.3);
+            }
+            .ca-badge.zone {
+                background: rgba(99, 102, 241, 0.14);
+                color: #c7d2fe;
+                border-color: rgba(99, 102, 241, 0.36);
+            }
+            .ca-badge.zone.rear {
+                background: rgba(236, 72, 153, 0.16);
+                color: #f9a8d4;
+                border-color: rgba(236, 72, 153, 0.45);
+            }
+            .ca-hint {
+                font-size: 9.5px;
+                color: #6b7280;
+            }
+            .ca-viewport {
+                position: relative;
+                width: 100%;
+                flex: 1 1 210px;
+                min-height: 190px;
+                background: #0e1015;
+                border: 1px solid #262b36;
+                border-radius: 6px;
+                overflow: hidden;
+                cursor: grab;
+            }
+            .ca-viewport:active { cursor: grabbing; }
+            .ca-gl-canvas {
+                display: block;
+                width: 100%;
+                height: 100%;
+            }
+            .ca-gizmo-canvas {
+                position: absolute;
+                top: 8px;
+                right: 8px;
+                width: 78px;
+                height: 78px;
+                pointer-events: none;
+            }
+            .ca-empty {
+                position: absolute;
+                inset: 0;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                text-align: center;
+                padding: 12px;
+                color: #6b7280;
+                font-size: 11px;
+                pointer-events: none;
+            }
+            .ca-anchor-dot {
+                position: absolute;
+                width: 10px;
+                height: 10px;
+                margin: -5px 0 0 -5px;
+                border-radius: 50%;
+                border: 1.5px solid rgba(56, 189, 248, 0.85);
+                background: rgba(56, 189, 248, 0.18);
+                pointer-events: none;
+                display: none;
+            }
+            .ca-sliders {
+                display: flex;
+                flex-direction: column;
+                gap: 5px;
+                background: #1a1e26;
+                border: 1px solid #262b36;
+                border-radius: 6px;
+                padding: 7px 8px;
+            }
+            .ca-slider-row {
+                display: grid;
+                grid-template-columns: 92px 1fr 48px;
+                align-items: center;
+                gap: 8px;
+            }
+            .ca-slider-row.muted { opacity: 0.45; }
+            .ca-slider-label {
+                font-size: 10.5px;
+                color: #cbd5e1;
+                white-space: nowrap;
+            }
+            .ca-slider {
+                width: 100%;
+                height: 4px;
+                accent-color: #4f8cff;
+                cursor: pointer;
+                margin: 0;
+            }
+            .ca-slider-val {
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                font-size: 10.5px;
+                color: #93c5fd;
+                text-align: right;
+            }
+            .ca-prompt-box {
+                width: 100%;
+                box-sizing: border-box;
+                background: #111318;
+                border: 1px solid #262b36;
+                border-radius: 5px;
+                padding: 5px 7px;
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                font-size: 10px;
+                line-height: 1.35;
+                color: #d1d5db;
+                min-height: 48px;
+                max-height: 86px;
+                resize: vertical;
+                outline: none;
+                user-select: text;
+            }
+            .ca-prompt-box:focus {
+                border-color: #4f8cff;
+            }
+            .ca-prompt-box.edited {
+                border-color: rgba(245, 158, 11, 0.65);
+            }
+            .ca-actions {
+                display: grid;
+                grid-template-columns: 1.15fr 1fr 0.72fr;
+                gap: 6px;
+            }
+            .ca-btn {
+                border: 1px solid #303746;
+                border-radius: 5px;
+                padding: 6px 8px;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+                background: #232834;
+                color: #e5e7eb;
+                transition: filter 120ms ease, opacity 120ms ease, background 120ms ease;
+            }
+            .ca-btn:hover:not(:disabled) { filter: brightness(1.12); }
+            .ca-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+            .ca-btn.play {
+                background: #1f7a4c;
+                border-color: #2ecc71;
+                color: #ecfdf5;
+            }
+            .ca-btn.play.active-pulse {
+                box-shadow: 0 0 0 2px rgba(46, 204, 113, 0.25);
+            }
+            .ca-btn.skip {
+                background: #2a2f3c;
+                border-color: #4b5563;
+            }
+            .ca-btn.reset {
+                background: #20242e;
+                border-color: #363d4d;
+                color: #cbd5e1;
+            }
+        `;
+        document.head.appendChild(styleEl);
+    }
+
+    const root = document.createElement("div");
+    root.className = "ca-root";
+
+    // Prevent LiteGraph from hijacking pointer drags / wheel inside the widget
+    for (const evtName of ["pointerdown", "mousedown", "wheel", "dblclick", "keydown", "keyup"]) {
+        root.addEventListener(evtName, (e) => {
+            e.stopPropagation();
+        });
+    }
+
+    root.innerHTML = `
+        <div class="ca-header">
+            <div class="ca-badges">
+                <span class="ca-badge" data-role="status">Idle</span>
+                <span class="ca-badge mode25d" data-role="depth-badge">2.5D</span>
+                <span class="ca-badge zone" data-role="zone-badge">Center</span>
+            </div>
+            <span class="ca-hint">Drag to orbit · Scroll to zoom</span>
+        </div>
+        <div class="ca-viewport" data-role="viewport">
+            <canvas class="ca-gl-canvas" data-role="gl"></canvas>
+            <canvas class="ca-gizmo-canvas" width="96" height="96" data-role="gizmo"></canvas>
+            <div class="ca-anchor-dot" data-role="anchor-dot"></div>
+            <div class="ca-empty" data-role="empty">Run workflow to pause &amp; adjust camera angle</div>
+        </div>
+        <div class="ca-sliders">
+            <div class="ca-slider-row">
+                <span class="ca-slider-label">Horizontal (Yaw)</span>
+                <input class="ca-slider" type="range" min="-180" max="180" step="1" value="0" data-role="yaw">
+                <span class="ca-slider-val" data-role="yaw-val">0°</span>
+            </div>
+            <div class="ca-slider-row">
+                <span class="ca-slider-label">Vertical (Pitch)</span>
+                <input class="ca-slider" type="range" min="-60" max="60" step="1" value="0" data-role="pitch">
+                <span class="ca-slider-val" data-role="pitch-val">0°</span>
+            </div>
+            <div class="ca-slider-row">
+                <span class="ca-slider-label">Zoom</span>
+                <input class="ca-slider" type="range" min="-50" max="50" step="1" value="0" data-role="zoom">
+                <span class="ca-slider-val" data-role="zoom-val">0%</span>
+            </div>
+            <div class="ca-slider-row muted" data-role="depth-row">
+                <span class="ca-slider-label">3D Depth</span>
+                <input class="ca-slider" type="range" min="0" max="1" step="0.02" value="0.35" data-role="depth">
+                <span class="ca-slider-val" data-role="depth-val">0.35</span>
+            </div>
+        </div>
+        <textarea class="ca-prompt-box" data-role="prompt" rows="3" placeholder="No camera shift (original framing will be kept)."></textarea>
+        <div class="ca-actions">
+            <button class="ca-btn play" type="button" data-role="play" disabled>▶ Play</button>
+            <button class="ca-btn skip" type="button" data-role="skip" disabled>⏭ Skip (Keep Original)</button>
+            <button class="ca-btn reset" type="button" data-role="reset">↺ Reset</button>
+        </div>
+    `;
+
+    const q = (role) => root.querySelector(`[data-role="${role}"]`);
+    const statusBadge = q("status");
+    const depthBadge = q("depth-badge");
+    const zoneBadge = q("zone-badge");
+    const viewport = q("viewport");
+    const glCanvas = q("gl");
+    const gizmoCanvas = q("gizmo");
+    const anchorDot = q("anchor-dot");
+    const emptyMsg = q("empty");
+    const yawInput = q("yaw");
+    const pitchInput = q("pitch");
+    const zoomInput = q("zoom");
+    const depthInput = q("depth");
+    const depthRow = q("depth-row");
+    const yawVal = q("yaw-val");
+    const pitchVal = q("pitch-val");
+    const zoomVal = q("zoom-val");
+    const depthVal = q("depth-val");
+    const promptBox = q("prompt");
+    const playBtn = q("play");
+    const skipBtn = q("skip");
+    const resetBtn = q("reset");
+
+    const state = {
+        waiting: false,
+        hasImage: false,
+        hasDepth: false,
+        depthSource: "off",
+        imgW: 512,
+        imgH: 512,
+        yaw: 0,
+        pitch: 0,
+        zoom: 0,
+        depthStrength: 0.35,
+        anchorX: 0.5,
+        anchorY: 0.5,
+        pivotDepth: 0.5,
+        promptStyle: "Universal Edit (Preserve Scene)",
+        scenePrompt: "",
+        promptManuallyEdited: false,
+        submitting: false,
+    };
+
+    // -----------------------------------------------------------------------
+    // Initialize WebGL 1.0 renderer
+    // -----------------------------------------------------------------------
+    let gl = null;
+    let program = null;
+    let indexCount = 0;
+    let colorTex = null;
+    let depthTex = null;
+    let uniforms = {};
+
+    function initWebGL() {
+        gl = glCanvas.getContext("webgl", {
+            antialias: true,
+            preserveDrawingBuffer: true,
+            alpha: false,
+        }) || glCanvas.getContext("experimental-webgl", {
+            antialias: true,
+            preserveDrawingBuffer: true,
+            alpha: false,
+        });
+
+        if (!gl) {
+            emptyMsg.textContent = "WebGL unavailable in this browser";
+            return false;
+        }
+
+        program = createProgram(gl, VERTEX_SHADER_SRC, FRAGMENT_SHADER_SRC);
+        gl.useProgram(program);
+
+        // Build subdivided 160x160 grid mesh (25,921 vertices -> fits Uint16Array)
+        const cols = GRID_SEGMENTS;
+        const rows = GRID_SEGMENTS;
+        const uvs = new Float32Array((cols + 1) * (rows + 1) * 2);
+        let ptr = 0;
+        for (let r = 0; r <= rows; r++) {
+            const v = r / rows;
+            for (let c = 0; c <= cols; c++) {
+                uvs[ptr++] = c / cols;
+                uvs[ptr++] = v;
+            }
+        }
+
+        const indices = new Uint16Array(cols * rows * 6);
+        let iptr = 0;
+        for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+                const i0 = r * (cols + 1) + c;
+                const i1 = i0 + 1;
+                const i2 = i0 + (cols + 1);
+                const i3 = i2 + 1;
+                indices[iptr++] = i0;
+                indices[iptr++] = i2;
+                indices[iptr++] = i1;
+                indices[iptr++] = i1;
+                indices[iptr++] = i2;
+                indices[iptr++] = i3;
+            }
+        }
+        indexCount = indices.length;
+
+        const uvBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, uvs, gl.STATIC_DRAW);
+
+        const aUv = gl.getAttribLocation(program, "a_uv");
+        gl.enableVertexAttribArray(aUv);
+        gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 0, 0);
+
+        const idxBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+
+        const makeTex = () => {
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 255]));
+            return tex;
+        };
+
+        colorTex = makeTex();
+        depthTex = makeTex();
+
+        uniforms = {
+            u_mvp: gl.getUniformLocation(program, "u_mvp"),
+            u_colorTex: gl.getUniformLocation(program, "u_colorTex"),
+            u_depthTex: gl.getUniformLocation(program, "u_depthTex"),
+            u_hasImage: gl.getUniformLocation(program, "u_hasImage"),
+            u_hasDepth: gl.getUniformLocation(program, "u_hasDepth"),
+            u_depthStrength: gl.getUniformLocation(program, "u_depthStrength"),
+            u_pivotDepth: gl.getUniformLocation(program, "u_pivotDepth"),
+            u_planeW: gl.getUniformLocation(program, "u_planeW"),
+            u_planeH: gl.getUniformLocation(program, "u_planeH"),
+            u_anchor: gl.getUniformLocation(program, "u_anchor"),
+            u_texelSize: gl.getUniformLocation(program, "u_texelSize"),
+        };
+
+        gl.enable(gl.DEPTH_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.clearColor(0.07, 0.08, 0.10, 1.0);
+        return true;
+    }
+
+    initWebGL();
+
+    function renderFrame(targetWidth, targetHeight, fillViewport = false) {
+        if (!gl || !program) return;
+
+        const w = Math.max(1, Math.floor(targetWidth));
+        const h = Math.max(1, Math.floor(targetHeight));
+        if (glCanvas.width !== w || glCanvas.height !== h) {
+            glCanvas.width = w;
+            glCanvas.height = h;
+        }
+
+        gl.viewport(0, 0, w, h);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.useProgram(program);
+
+        const viewAspect = w / h;
+        const imgAspect = state.imgW / Math.max(1, state.imgH);
+        const planeH = 2.0;
+        const planeW = planeH * imgAspect;
+
+        const fovRad = (42.0 * Math.PI) / 180.0;
+        const tanHalf = Math.tan(fovRad * 0.5);
+
+        // Compute base camera distance so the entire image fits cleanly at yaw=0, pitch=0, zoom=0
+        const distV = (planeH * 0.5) / tanHalf;
+        const distH = (planeW * 0.5) / (tanHalf * viewAspect);
+        const pad = fillViewport ? 1.0 : 1.04;
+        const baseDist = Math.max(distV, distH) * pad;
+
+        const zoomScale = state.zoom >= 0
+            ? 1.0 + state.zoom / 50.0
+            : 1.0 / (1.0 - state.zoom / 50.0);
+        const dist = baseDist / zoomScale;
+
+        // Prevent edge-on "paper sliver" at ±90° while keeping the clean side flip past 90°
+        const absYaw = Math.abs(state.yaw);
+        const yawSign = state.yaw < 0 ? -1 : (state.yaw > 0 ? 1 : 0);
+        const visualYaw = absYaw <= 90
+            ? yawSign * (absYaw / 90.0) * 62.0
+            : yawSign * (118.0 + ((absYaw - 90.0) / 90.0) * 62.0);
+        const yawRad = (visualYaw * Math.PI) / 180.0;
+        const pitchRad = (state.pitch * Math.PI) / 180.0;
+
+        const proj = mat4Perspective(fovRad, viewAspect, 0.05, 50.0);
+        // Right-handed orbit: +yaw orbits camera to right (rotY(-yaw)), +pitch tilts up to high angle (rotX(+pitch))
+        const view = mat4Translate(0.0, 0.0, -dist);
+        const rot = mat4Multiply(mat4RotateX(pitchRad), mat4RotateY(-yawRad));
+        const mvp = mat4Multiply(proj, mat4Multiply(view, rot));
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, colorTex);
+        gl.uniform1i(uniforms.u_colorTex, 0);
+
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, depthTex);
+        gl.uniform1i(uniforms.u_depthTex, 1);
+
+        gl.uniformMatrix4fv(uniforms.u_mvp, false, mvp);
+        gl.uniform1f(uniforms.u_hasImage, state.hasImage ? 1.0 : 0.0);
+        gl.uniform1f(uniforms.u_hasDepth, state.hasDepth ? 1.0 : 0.0);
+        gl.uniform1f(uniforms.u_depthStrength, state.hasDepth ? state.depthStrength * 1.15 : 0.0);
+        gl.uniform1f(uniforms.u_pivotDepth, state.pivotDepth);
+        gl.uniform1f(uniforms.u_planeW, planeW);
+        gl.uniform1f(uniforms.u_planeH, planeH);
+        gl.uniform2f(uniforms.u_anchor, state.anchorX, state.anchorY);
+        gl.uniform2f(uniforms.u_texelSize, 1.0 / Math.max(1, state.imgW), 1.0 / Math.max(1, state.imgH));
+
+        gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_SHORT, 0);
+    }
+
+    function refreshAll() {
+        yawInput.value = String(Math.round(state.yaw));
+        pitchInput.value = String(Math.round(state.pitch));
+        zoomInput.value = String(Math.round(state.zoom));
+        depthInput.value = String(state.depthStrength.toFixed(2));
+
+        yawVal.textContent = `${Math.round(state.yaw)}°`;
+        pitchVal.textContent = `${Math.round(state.pitch)}°`;
+        zoomVal.textContent = `${Math.round(state.zoom)}%`;
+        depthVal.textContent = state.depthStrength.toFixed(2);
+
+        // Status & mode badges
+        if (state.waiting) {
+            statusBadge.textContent = "Waiting for Play";
+            statusBadge.className = "ca-badge waiting";
+        } else {
+            statusBadge.textContent = state.hasImage ? "Ready" : "Idle";
+            statusBadge.className = "ca-badge";
+        }
+
+        if (state.hasDepth) {
+            const srcLabel = state.depthSource === "external" ? "3D Depth (Ext)" : "3D Depth";
+            depthBadge.textContent = srcLabel;
+            depthBadge.className = "ca-badge depth3d";
+            depthRow.classList.remove("muted");
+            depthInput.disabled = false;
+        } else {
+            depthBadge.textContent = "2.5D";
+            depthBadge.className = "ca-badge mode25d";
+            depthRow.classList.add("muted");
+            depthInput.disabled = true;
+        }
+
+        const canSubmit = state.waiting && !state.submitting;
+        playBtn.disabled = !canSubmit;
+        skipBtn.disabled = !canSubmit;
+        playBtn.classList.toggle("active-pulse", canSubmit);
+
+        emptyMsg.style.display = state.hasImage ? "none" : "flex";
+        anchorDot.style.display = "none";
+
+        const zone = getYawZoneInfo(state.yaw);
+        zoneBadge.textContent = zone.label;
+        zoneBadge.className = zone.isRear ? "ca-badge zone rear" : "ca-badge zone";
+
+        const style = getPromptStyleFromNode(node, state.promptStyle);
+        const scenePrompt = getScenePromptFromNode(node, state.scenePrompt);
+        if (!state.promptManuallyEdited) {
+            const promptText = buildCameraPromptPreview(
+                state.yaw, state.pitch, state.zoom, state.anchorX, state.anchorY, style, scenePrompt
+            );
+            promptBox.value = promptText;
+        }
+        promptBox.classList.toggle("edited", state.promptManuallyEdited);
+
+        const rect = viewport.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const vw = Math.max(120, rect.width * dpr);
+        const vh = Math.max(120, rect.height * dpr);
+        renderFrame(vw, vh, false);
+        drawOrbitGizmo(gizmoCanvas, state.yaw, state.pitch, state.zoom, state.hasDepth);
+    }
+
+    function captureCleanPreviewDataUrl() {
+        if (!gl || !state.hasImage) return "";
+        const maxSide = 1024;
+        const scale = maxSide / Math.max(state.imgW, state.imgH, 1);
+        const cw = Math.max(64, Math.round(state.imgW * Math.min(1, scale)));
+        const ch = Math.max(64, Math.round(state.imgH * Math.min(1, scale)));
+
+        const prevW = glCanvas.width;
+        const prevH = glCanvas.height;
+        renderFrame(cw, ch, true);
+        let dataUrl = "";
+        try {
+            dataUrl = glCanvas.toDataURL("image/png");
+        } catch (err) {
+            console.warn("[CameraAdjust] toDataURL failed:", err);
+        }
+        renderFrame(prevW, prevH, false);
+        return dataUrl;
+    }
+
+    function uploadTexture(tex, img) {
+        if (!gl) return;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    }
+
+    function samplePivotDepth(img, ax, ay) {
+        try {
+            const c = document.createElement("canvas");
+            c.width = img.naturalWidth || img.width;
+            c.height = img.naturalHeight || img.height;
+            const ctx = c.getContext("2d");
+            if (!ctx || c.width === 0 || c.height === 0) return 0.5;
+            ctx.drawImage(img, 0, 0);
+            const sx = Math.max(0, Math.min(c.width - 1, Math.round(ax * (c.width - 1))));
+            const sy = Math.max(0, Math.min(c.height - 1, Math.round(ay * (c.height - 1))));
+            const d = ctx.getImageData(sx, sy, 1, 1).data;
+            return d[0] / 255.0;
+        } catch {
+            return 0.5;
+        }
+    }
+
+    function loadImageFromUri(uri) {
+        return new Promise((resolve, reject) => {
+            if (!uri) {
+                reject(new Error("Empty image URI"));
+                return;
+            }
+            const img = new Image();
+            img.crossOrigin = "anonymous";
+            img.onload = () => resolve(img);
+            img.onerror = (err) => reject(err);
+            img.src = uri;
+        });
+    }
+
+    async function applyWaitingPayload(data) {
+        state.waiting = true;
+        state.submitting = false;
+        state.anchorX = typeof data.anchor_x === "number" ? data.anchor_x : 0.5;
+        state.anchorY = typeof data.anchor_y === "number" ? data.anchor_y : 0.5;
+        state.promptStyle = data.prompt_style || state.promptStyle;
+        state.scenePrompt = typeof data.scene_prompt === "string" ? data.scene_prompt : "";
+        state.promptManuallyEdited = false;
+        state.depthSource = data.depth_source || (data.has_depth ? "auto" : "off");
+        state.yaw = typeof data.horizontal === "number" ? data.horizontal : 0;
+        state.pitch = typeof data.vertical === "number" ? data.vertical : 0;
+        state.zoom = typeof data.zoom === "number" ? data.zoom : 0;
+
+        if (data.preview_image) {
+            try {
+                const img = await loadImageFromUri(data.preview_image);
+                state.imgW = data.width || img.naturalWidth || 512;
+                state.imgH = data.height || img.naturalHeight || 512;
+                uploadTexture(colorTex, img);
+                state.hasImage = true;
+            } catch (err) {
+                console.warn("[CameraAdjust] Failed to load preview image:", err);
+                state.hasImage = false;
+            }
+        }
+
+        if (data.has_depth && data.depth_image) {
+            try {
+                const dImg = await loadImageFromUri(data.depth_image);
+                uploadTexture(depthTex, dImg);
+                state.pivotDepth = samplePivotDepth(dImg, state.anchorX, state.anchorY);
+                state.hasDepth = true;
+            } catch (err) {
+                console.warn("[CameraAdjust] Failed to load depth image:", err);
+                state.hasDepth = false;
+            }
+        } else {
+            state.hasDepth = false;
+            state.pivotDepth = 0.5;
+        }
+
+        refreshAll();
+    }
+
+    function clearWaitingState() {
+        state.waiting = false;
+        state.submitting = false;
+        refreshAll();
+    }
+
+    async function submitDecision(skipped) {
+        if (!state.waiting || state.submitting) return;
+        state.submitting = true;
+        refreshAll();
+
+        const isShifted =
+            Math.abs(state.yaw) >= YAW_EPS ||
+            Math.abs(state.pitch) >= PITCH_EPS ||
+            Math.abs(state.zoom) >= ZOOM_EPS;
+        const previewB64 = (!skipped && isShifted) ? captureCleanPreviewDataUrl() : null;
+
+        try {
+            const resp = await api.fetchApi("/camera_adjust/resume", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    node_id: String(node.id),
+                    horizontal: state.yaw,
+                    vertical: state.pitch,
+                    zoom: state.zoom,
+                    anchor_x: state.anchorX,
+                    anchor_y: state.anchorY,
+                    skipped: Boolean(skipped),
+                    preview_b64: previewB64,
+                    custom_prompt: promptBox.value,
+                    custom_prompt_edited: Boolean(state.promptManuallyEdited),
+                }),
+            });
+            if (!resp.ok) {
+                const txt = await resp.text();
+                console.warn("[CameraAdjust] /resume failed:", resp.status, txt);
+            }
+        } catch (err) {
+            console.error("[CameraAdjust] /resume network error:", err);
+        } finally {
+            state.waiting = false;
+            state.submitting = false;
+            refreshAll();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // UI Events
+    // -----------------------------------------------------------------------
+    promptBox.addEventListener("input", () => {
+        state.promptManuallyEdited = true;
+        promptBox.classList.add("edited");
+    });
+
+    yawInput.addEventListener("input", () => {
+        state.yaw = parseFloat(yawInput.value) || 0;
+        state.promptManuallyEdited = false;
+        refreshAll();
+    });
+    pitchInput.addEventListener("input", () => {
+        state.pitch = parseFloat(pitchInput.value) || 0;
+        state.promptManuallyEdited = false;
+        refreshAll();
+    });
+    zoomInput.addEventListener("input", () => {
+        state.zoom = parseFloat(zoomInput.value) || 0;
+        state.promptManuallyEdited = false;
+        refreshAll();
+    });
+    depthInput.addEventListener("input", () => {
+        state.depthStrength = parseFloat(depthInput.value) || 0;
+        refreshAll();
+    });
+
+    playBtn.addEventListener("click", () => submitDecision(false));
+    skipBtn.addEventListener("click", () => submitDecision(true));
+    resetBtn.addEventListener("click", () => {
+        state.yaw = 0;
+        state.pitch = 0;
+        state.zoom = 0;
+        state.promptManuallyEdited = false;
+        refreshAll();
+    });
+
+    // Mouse drag to orbit Yaw/Pitch
+    let dragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let dragStartYaw = 0;
+    let dragStartPitch = 0;
+
+    viewport.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        dragging = true;
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+        dragStartYaw = state.yaw;
+        dragStartPitch = state.pitch;
+        viewport.setPointerCapture?.(e.pointerId);
+    });
+
+    viewport.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - dragStartX;
+        const dy = e.clientY - dragStartY;
+        state.yaw = Math.max(-180, Math.min(180, dragStartYaw + dx * 0.45));
+        state.pitch = Math.max(-60, Math.min(60, dragStartPitch + dy * 0.30));
+        state.promptManuallyEdited = false;
+        refreshAll();
+    });
+
+    const endDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        viewport.releasePointerCapture?.(e.pointerId);
+    };
+    viewport.addEventListener("pointerup", endDrag);
+    viewport.addEventListener("pointercancel", endDrag);
+
+    // Scroll wheel to Zoom
+    viewport.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 4 : -4;
+        state.zoom = Math.max(-50, Math.min(50, state.zoom + delta));
+        state.promptManuallyEdited = false;
+        refreshAll();
+    }, { passive: false });
+
+    // Double-click resets orbit
+    viewport.addEventListener("dblclick", () => {
+        state.yaw = 0;
+        state.pitch = 0;
+        state.zoom = 0;
+        state.promptManuallyEdited = false;
+        refreshAll();
+    });
+
+    // Resize observer keeps WebGL crisp when user resizes the node
+    const resizeObserver = new ResizeObserver(() => {
+        refreshAll();
+    });
+    resizeObserver.observe(viewport);
+
+    // Add DOM widget to ComfyUI node
+    const widget = node.addDOMWidget("camera_adjust_ui", "custom", root, {
+        serialize: false,
+        hideOnZoom: false,
+    });
+    widget.computeSize = (width) => [Math.max(400, width || 430), 495];
+
+    // Enforce comfortable minimum node size
+    const origMin = [430, 660];
+    if (!node.size || node.size[0] < origMin[0] || node.size[1] < origMin[1]) {
+        node.setSize?.([Math.max(node.size?.[0] || 0, origMin[0]), Math.max(node.size?.[1] || 0, origMin[1])]);
+    }
+
+    const controller = {
+        node,
+        applyWaitingPayload,
+        clearWaitingState,
+        refreshAll,
+        dispose() {
+            resizeObserver.disconnect();
+        },
+        async syncFromServer() {
+            try {
+                const resp = await api.fetchApi(`/camera_adjust/state?node_id=${encodeURIComponent(String(node.id))}`);
+                if (!resp.ok) return;
+                const data = await resp.json();
+                if (data && data.waiting) {
+                    await applyWaitingPayload(data);
+                }
+            } catch {
+                // Ignore transient errors on startup
+            }
+        },
+    };
+
+    // Reconnect automatically if the browser was refreshed while paused
+    setTimeout(() => controller.syncFromServer(), 180);
+    setTimeout(() => controller.refreshAll(), 60);
+
+    return controller;
+}
+
+// ---------------------------------------------------------------------------
+// Register ComfyUI Extension
+// ---------------------------------------------------------------------------
+app.registerExtension({
+    name: "ComfyUI.CameraAdjust",
+
+    async setup() {
+        api.addEventListener("camera_adjust.waiting", (event) => {
+            const data = event.detail;
+            if (!data || data.node_id === undefined) return;
+            const ctrl = findControllerByNodeId(data.node_id);
+            if (ctrl) {
+                ctrl.applyWaitingPayload(data);
+            }
+        });
+
+        api.addEventListener("camera_adjust.resumed", (event) => {
+            const data = event.detail;
+            if (!data || data.node_id === undefined) return;
+            const ctrl = findControllerByNodeId(data.node_id);
+            if (ctrl) {
+                ctrl.clearWaitingState();
+            }
+        });
+
+        api.addEventListener("execution_interrupted", () => {
+            for (const ctrl of nodeControllers) {
+                ctrl.clearWaitingState();
+            }
+        });
+    },
+
+    async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (nodeData.name !== NODE_TYPE) return;
+
+        const origCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const r = origCreated ? origCreated.apply(this, arguments) : undefined;
+            if (this._cameraAdjustCtrl) {
+                this._cameraAdjustCtrl.dispose();
+                nodeControllers.delete(this._cameraAdjustCtrl);
+            }
+            const ctrl = createCameraAdjustWidget(this);
+            this._cameraAdjustCtrl = ctrl;
+            nodeControllers.add(ctrl);
+            return r;
+        };
+
+        const origConfigure = nodeType.prototype.onConfigure;
+        nodeType.prototype.onConfigure = function () {
+            const r = origConfigure ? origConfigure.apply(this, arguments) : undefined;
+            if (this._cameraAdjustCtrl) {
+                setTimeout(() => this._cameraAdjustCtrl?.syncFromServer(), 200);
+            }
+            return r;
+        };
+
+        const origResize = nodeType.prototype.onResize;
+        nodeType.prototype.onResize = function (size) {
+            if (size) {
+                size[0] = Math.max(size[0], 410);
+                size[1] = Math.max(size[1], 590);
+            }
+            const r = origResize ? origResize.apply(this, arguments) : undefined;
+            if (this._cameraAdjustCtrl) this._cameraAdjustCtrl.refreshAll();
+            return r;
+        };
+
+        const origRemoved = nodeType.prototype.onRemoved;
+        nodeType.prototype.onRemoved = function () {
+            if (this._cameraAdjustCtrl) {
+                this._cameraAdjustCtrl.dispose();
+                nodeControllers.delete(this._cameraAdjustCtrl);
+                this._cameraAdjustCtrl = null;
+            }
+            return origRemoved ? origRemoved.apply(this, arguments) : undefined;
+        };
+    },
+});

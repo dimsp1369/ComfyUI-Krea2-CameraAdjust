@@ -1,0 +1,4 @@
+# All dependencies are already included in standard ComfyUI environments.
+# Optional for built-in Auto Depth (Depth Anything V2 Small):
+# transformers>=4.42.0
+# huggingface_hub>=0.23.0

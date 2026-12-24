@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-cameraadjust"
+version = "1.0.0"
+description = "Universal interactive camera-angle adjustment node for ComfyUI with live WebGL 3D depth parallax (Depth Anything V2 Small), 2.5D orbit fallback, anchor-ready controls, auto camera prompts, and switch routing."
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/dimsp1369/ComfyUI-CameraAdjust"
+
+[tool.comfy]
+PublisherId = "mr47th"
+DisplayName = "ComfyUI Camera Adjust"
+Icon = ""
