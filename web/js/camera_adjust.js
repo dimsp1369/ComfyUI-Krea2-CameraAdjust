@@ -1355,6 +1355,9 @@ function createCameraAdjustWidget(node) {
             }
             .ca-splat-canvas {
                 position: absolute;
+                left: 50%;
+                top: 50%;
+                transform: translate(-50%, -50%);
                 display: none;
                 background: #0b0d12;
                 border: 1px solid rgba(148, 163, 184, 0.35);
@@ -1902,14 +1905,12 @@ function createCameraAdjustWidget(node) {
     }
 
     function layoutAndRenderSplat() {
-        const rect = viewport.getBoundingClientRect();
-        const viewW = Math.max(120, rect.width);
-        const viewH = Math.max(120, rect.height);
+        // Use unscaled clientWidth/clientHeight so ComfyUI LiteGraph CSS zoom never shifts or overflows the frame.
+        const viewW = Math.max(120, viewport.clientWidth || viewport.offsetWidth || 240);
+        const viewH = Math.max(120, viewport.clientHeight || viewport.offsetHeight || 200);
         const draftW = splatRenderer.srcW || state.imgW || 1;
         const draftH = splatRenderer.srcH || state.imgH || 1;
         const fit = computeFittedDraftRect(viewW, viewH, draftW, draftH);
-        splatCanvas.style.left = fit.left + "px";
-        splatCanvas.style.top = fit.top + "px";
         splatCanvas.style.width = fit.width + "px";
         splatCanvas.style.height = fit.height + "px";
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
