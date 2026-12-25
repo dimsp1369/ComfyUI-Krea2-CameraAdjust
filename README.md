@@ -38,8 +38,8 @@ Two steps — **no compiler or `llama-cpp-python` required**:
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/dimsp1369/ComfyUI-CameraAdjust.git
-cd ComfyUI-CameraAdjust
+git clone https://github.com/dimsp1369/ComfyUI-Krea2-CameraAdjust.git
+cd ComfyUI-Krea2-CameraAdjust
 pip install -r requirements.txt
 ```
 

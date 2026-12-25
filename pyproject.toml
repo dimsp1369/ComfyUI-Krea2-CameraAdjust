@@ -14,7 +14,7 @@ dependencies = [
 
 [project.urls]
 # Update this URL if you publish under a different GitHub owner/repository name.
-Repository = "https://github.com/dimsp1369/ComfyUI-CameraAdjust"
+Repository = "https://github.com/dimsp1369/ComfyUI-Krea2-CameraAdjust"
 
 [tool.comfy]
 PublisherId = "mr47th"
