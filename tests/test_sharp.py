@@ -180,7 +180,8 @@ def test_routes_and_fallback(pkg, ps, events):
             assert r2.status == 404, r2.status
             print("PASS: test_routes_and_splat_serve")
 
-            # 2. Test graceful fallback when SHARP errors
+            # 2. Test graceful fallback when SHARP errors (clear cache from test 1 so SHARP re-runs)
+            nodes_mod.clear_scene_cache()
             def _boom(_img):
                 raise RuntimeError("simulated OOM")
             sharp_mod.predict_splat = _boom

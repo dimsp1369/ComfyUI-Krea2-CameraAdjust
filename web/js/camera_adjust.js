@@ -1621,6 +1621,11 @@ function createCameraAdjustWidget(node) {
                 color: #fbbf24;
                 border-color: rgba(245, 158, 11, 0.45);
             }
+            .ca-badge.cached {
+                background: rgba(34, 197, 94, 0.18);
+                color: #4ade80;
+                border-color: rgba(34, 197, 94, 0.5);
+            }
             .ca-badge.depth3d {
                 background: rgba(56, 189, 248, 0.15);
                 color: #38bdf8;
@@ -2065,6 +2070,7 @@ function createCameraAdjustWidget(node) {
         scenePrompt: "",
         promptManuallyEdited: false,
         submitting: false,
+        cached: false, // True after Play/Resume while the 3DGS/2.5D scene stays live for multi-angle Pass 2
         // Option 3 live preview
         canLivePreview: false,
         liveMode: "Auto on Release",
@@ -2540,6 +2546,9 @@ function createCameraAdjustWidget(node) {
         if (state.waiting) {
             statusBadge.textContent = "Waiting for Play";
             statusBadge.className = "ca-badge waiting";
+        } else if (state.cached && state.hasImage) {
+            statusBadge.textContent = "Ready (Cached)";
+            statusBadge.className = "ca-badge cached";
         } else {
             statusBadge.textContent = state.hasImage ? "Ready" : "Idle";
             statusBadge.className = "ca-badge";
@@ -2558,10 +2567,12 @@ function createCameraAdjustWidget(node) {
             depthInput.disabled = true;
         }
 
-        const canSubmit = state.waiting && !state.submitting;
-        playBtn.disabled = !canSubmit;
-        skipBtn.disabled = !canSubmit;
-        playBtn.classList.toggle("active-pulse", canSubmit);
+        const canPlay = state.waiting && !state.submitting;
+        const canRenderCached = !state.waiting && state.cached && state.hasImage && !state.submitting;
+        playBtn.disabled = !(canPlay || canRenderCached);
+        playBtn.textContent = canRenderCached ? "▶ Render Angle" : "▶ Play";
+        skipBtn.disabled = !canPlay;
+        playBtn.classList.toggle("active-pulse", canPlay);
 
         emptyMsg.style.display = state.hasImage ? "none" : "flex";
         if (!usingSplatNow()) {
@@ -3141,6 +3152,7 @@ function createCameraAdjustWidget(node) {
 
     async function applyWaitingPayload(data) {
         state.waiting = true;
+        state.cached = false;
         state.submitting = false;
         state.anchorX = typeof data.anchor_x === "number" ? data.anchor_x : 0.5;
         state.anchorY = typeof data.anchor_y === "number" ? data.anchor_y : 0.5;
@@ -3218,26 +3230,26 @@ function createCameraAdjustWidget(node) {
         stopLivePolling();
         state.liveRendering = false;
         state.liveActiveReq = null;
-        state.splatFetchSeq++;
-        state.splatReady = false;
-        if (state.splatStatus === "loading" || state.splatStatus === "pending") state.splatStatus = "off";
-        // Release heavy splat textures + sort worker, but keep the WebGL context alive for the next run!
-        splatRenderer.disposeResources();
+        // Keep the loaded 3DGS/2.5D scene live in Cached mode so the user can queue more angles without re-running Pass 1!
+        if (state.hasImage) {
+            state.cached = true;
+        } else {
+            state.cached = false;
+            state.splatFetchSeq++;
+            state.splatReady = false;
+            if (state.splatStatus === "loading" || state.splatStatus === "pending") state.splatStatus = "off";
+            splatRenderer.disposeResources();
+        }
         refreshAll();
     }
 
-    async function submitDecision(skipped) {
-        if (!state.waiting || state.submitting) return;
-        state.submitting = true;
-        refreshAll();
-
+    function buildCurrentAnglePayload(skipped) {
         const isShifted =
             Math.abs(state.yaw) >= YAW_EPS ||
             Math.abs(state.pitch) >= PITCH_EPS ||
             Math.abs(state.zoom) >= ZOOM_EPS ||
             Math.abs(state.panX) >= PAN_EPS ||
             Math.abs(state.panY) >= PAN_EPS;
-        cancelLiveDebounce();
         let previewB64 = null;
         let renderRefB64 = null;
         let depthCaptureB64 = null;
@@ -3261,35 +3273,43 @@ function createCameraAdjustWidget(node) {
                 renderRefB64 = splatRenderer.captureDataUrl(rw, rh, state.yaw, state.pitch, state.zoom, "image/png", 0.92, state.panX, state.panY);
             }
         }
-        // Release WebGL 3DGS textures & sort worker immediately before Pass 2 runs
-        // (keep the WebGL context alive; loseContext() permanently kills the canvas on subsequent runs!)
-        state.splatFetchSeq++;
-        state.splatReady = false;
-        splatRenderer.disposeResources();
+        return {
+            node_id: String(node.id),
+            horizontal: state.yaw,
+            vertical: state.pitch,
+            zoom: state.zoom,
+            pan_x: state.panX,
+            pan_y: state.panY,
+            anchor_x: state.anchorX,
+            anchor_y: state.anchorY,
+            skipped: Boolean(skipped),
+            preview_b64: previewB64,
+            custom_prompt: promptBox.value,
+            custom_prompt_edited: Boolean(state.promptManuallyEdited),
+            draft_orientation: effectiveDraftOrientation(),
+            use_3d_ref: Boolean(pass2Use3dRef && renderRefB64),
+            render_ref_b64: renderRefB64 || null,
+            ref_capture_b64: renderRefB64 || null,
+            depth_capture_b64: depthCaptureB64 || null,
+            preview_3d_denoise: Number(state.preview3dDenoise) || DEFAULT_PREVIEW_3D_DENOISE,
+        };
+    }
 
+    async function submitDecision(skipped) {
+        if (!state.waiting || state.submitting) return;
+        state.submitting = true;
+        refreshAll();
+        cancelLiveDebounce();
+        stopLivePolling();
+
+        const bodyObj = buildCurrentAnglePayload(skipped);
+        // Keep the loaded 3DGS/2.5D scene live in Cached mode so the user can render more angles
+        // without re-running Pass 1 (splat resources are freed when a new Pass 1 loads or node is removed).
         try {
             const resp = await api.fetchApi("/camera_adjust/resume", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    node_id: String(node.id),
-                    horizontal: state.yaw,
-                    vertical: state.pitch,
-                    zoom: state.zoom,
-                    pan_x: state.panX,
-                    pan_y: state.panY,
-                    anchor_x: state.anchorX,
-                    anchor_y: state.anchorY,
-                    skipped: Boolean(skipped),
-                    preview_b64: previewB64,
-                    custom_prompt: promptBox.value,
-                    custom_prompt_edited: Boolean(state.promptManuallyEdited),
-                    draft_orientation: effectiveDraftOrientation(),
-                    use_3d_ref: Boolean(pass2Use3dRef && renderRefB64),
-                    render_ref_b64: renderRefB64 || null,
-                    depth_capture_b64: depthCaptureB64 || null,
-                    preview_3d_denoise: Number(state.preview3dDenoise) || DEFAULT_PREVIEW_3D_DENOISE,
-                }),
+                body: JSON.stringify(bodyObj),
             });
             if (!resp.ok) {
                 const txt = await resp.text();
@@ -3299,6 +3319,45 @@ function createCameraAdjustWidget(node) {
             console.error("[CameraAdjust] /resume network error:", err);
         } finally {
             state.waiting = false;
+            state.cached = Boolean(state.hasImage);
+            state.submitting = false;
+            refreshAll();
+        }
+    }
+
+    async function renderCachedAngle() {
+        if (state.waiting || !state.cached || !state.hasImage || state.submitting) return;
+        state.submitting = true;
+        refreshAll();
+        cancelLiveDebounce();
+        stopLivePolling();
+
+        const bodyObj = buildCurrentAnglePayload(false);
+        const seedWidgets = findUpstreamSeedControlWidgets(node, app.graph);
+        const savedValues = seedWidgets.map((w) => [w, w.value]);
+        try {
+            const resp = await api.fetchApi("/camera_adjust/set_pending_angle", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(bodyObj),
+            });
+            if (!resp.ok) {
+                const txt = await resp.text();
+                console.warn("[CameraAdjust] /set_pending_angle failed:", resp.status, txt);
+                return;
+            }
+            // Temporarily pin upstream Pass 1 seed-control widgets to "fixed" so ComfyUI's native
+            // cache skips Pass 1 completely (0.0s), while downstream Pass 2 keeps its own seed mode.
+            for (const w of seedWidgets) {
+                w.value = "fixed";
+            }
+            await app.queuePrompt(0, 1);
+        } catch (err) {
+            console.error("[CameraAdjust] Render Angle error:", err);
+        } finally {
+            for (const [w, origVal] of savedValues) {
+                w.value = origVal;
+            }
             state.submitting = false;
             refreshAll();
         }
@@ -3362,7 +3421,13 @@ function createCameraAdjustWidget(node) {
         refreshAll();
     });
 
-    playBtn.addEventListener("click", () => submitDecision(false));
+    playBtn.addEventListener("click", () => {
+        if (state.waiting) {
+            submitDecision(false);
+        } else if (state.cached) {
+            renderCachedAngle();
+        }
+    });
     skipBtn.addEventListener("click", () => submitDecision(true));
     function resetCameraToDraft() {
         state.yaw = 0;
@@ -3664,6 +3729,49 @@ function createCameraAdjustWidget(node) {
     return controller;
 }
 
+// Walk node.inputs backwards recursively to find all upstream Pass 1 seed-control widgets
+// (never modifies startNode itself or any downstream Pass 2 nodes).
+function findUpstreamSeedControlWidgets(startNode, graph) {
+    const found = [];
+    if (!startNode || !graph) return found;
+    const links = graph.links;
+    const getLink = (lid) => {
+        if (lid === null || lid === undefined || !links) return null;
+        if (typeof links.get === "function") return links.get(lid) || null;
+        return links[lid] || null;
+    };
+    const getNode = (nid) => {
+        if (nid === null || nid === undefined) return null;
+        if (typeof graph.getNodeById === "function") return graph.getNodeById(nid) || null;
+        return graph._nodes_by_id?.[nid] || null;
+    };
+    const visited = new Set([startNode.id]);
+    const queue = [startNode];
+    while (queue.length > 0) {
+        const cur = queue.shift();
+        const inputs = cur && Array.isArray(cur.inputs) ? cur.inputs : [];
+        for (const inp of inputs) {
+            const lid = inp?.link;
+            if (lid === null || lid === undefined) continue;
+            const link = getLink(lid);
+            if (!link) continue;
+            const originId = Array.isArray(link) ? link[1] : link.origin_id;
+            if (originId === null || originId === undefined || visited.has(originId)) continue;
+            visited.add(originId);
+            const up = getNode(originId);
+            if (!up) continue;
+            const widgets = Array.isArray(up.widgets) ? up.widgets : [];
+            for (const w of widgets) {
+                if (w && (w.name === "control_after_generate" || w.name === "control_before_generate")) {
+                    found.push(w);
+                }
+            }
+            queue.push(up);
+        }
+    }
+    return found;
+}
+
 // ---------------------------------------------------------------------------
 // Register ComfyUI Extension
 // ---------------------------------------------------------------------------
@@ -3731,6 +3839,15 @@ app.registerExtension({
             const ctrl = findControllerByNodeId(data.node_id);
             if (ctrl) {
                 ctrl.clearWaitingState();
+            }
+        });
+
+        api.addEventListener("camera_adjust.replayed", (event) => {
+            const data = event.detail;
+            if (!data || data.node_id === undefined) return;
+            const ctrl = findControllerByNodeId(data.node_id);
+            if (ctrl) {
+                ctrl.refreshAll();
             }
         });
 

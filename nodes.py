@@ -17,6 +17,7 @@ Flow:
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import hashlib
 import io
 import logging
@@ -68,11 +69,116 @@ except ImportError:
     logger.debug("[CameraAdjust] comfy.model_management not available (headless mode).")
 
 # ---------------------------------------------------------------------------
-# Per-node waiting state & idempotent route registration
+# Per-node waiting state, LRU scene cache (2 entries), pending angles & routes
 # ---------------------------------------------------------------------------
+_SCENE_CACHE_MAX = 2
 _node_states: Dict[str, Dict[str, Any]] = {}
+_scene_cache: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
+_pending_angles: Dict[str, Dict[str, Any]] = {}
+_last_scenes: Dict[str, Dict[str, Any]] = {}
 _state_lock = threading.Lock()
 _routes_registered = False
+
+
+def _compute_image_sha256(image: torch.Tensor) -> str:
+    """Fast deterministic SHA256 digest of a ComfyUI image tensor (shape + float16 bytes)."""
+    try:
+        t = image.detach()
+        if t.ndim == 3:
+            t = t.unsqueeze(0)
+        cpu_u8 = t[:1].float().clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).cpu().contiguous()
+        h = hashlib.sha256()
+        h.update(str(tuple(int(d) for d in cpu_u8.shape)).encode("ascii"))
+        h.update(cpu_u8.numpy().tobytes())
+        return h.hexdigest()
+    except Exception:
+        return hashlib.sha256(str(tuple(int(d) for d in image.shape)).encode("ascii")).hexdigest()
+
+
+def _scene_cache_get(cache_key: Tuple[Any, ...]) -> Optional[Dict[str, Any]]:
+    with _state_lock:
+        entry = _scene_cache.get(cache_key)
+        if entry is None:
+            return None
+        _scene_cache.move_to_end(cache_key)
+        return dict(entry)
+
+
+def _scene_cache_update(cache_key: Optional[Tuple[Any, ...]], **fields: Any) -> None:
+    if cache_key is None:
+        return
+    with _state_lock:
+        entry = _scene_cache.get(cache_key)
+        if entry is None:
+            entry = {}
+            _scene_cache[cache_key] = entry
+        entry.update(fields)
+        _scene_cache.move_to_end(cache_key)
+        while len(_scene_cache) > _SCENE_CACHE_MAX:
+            _scene_cache.popitem(last=False)
+
+
+def clear_scene_cache() -> None:
+    """Clear the in-memory LRU scene cache, pending angles, and last scene metadata."""
+    with _state_lock:
+        _scene_cache.clear()
+        _pending_angles.clear()
+        _last_scenes.clear()
+
+
+def _parse_angle_payload(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize a /resume or /set_pending_angle JSON payload into one canonical dict."""
+    skipped = bool(data.get("skipped", data.get("skip", False)))
+    raw_yaw = data.get("horizontal", data.get("yaw", 0.0))
+    raw_pitch = data.get("vertical", data.get("pitch", 0.0))
+    horizontal = _clamp(raw_yaw, -180.0, 180.0)
+    vertical = _clamp(raw_pitch, -60.0, 60.0)
+    zoom = _clamp(data.get("zoom", 0.0), -50.0, 50.0)
+    pan_x = _clamp(data.get("pan_x", 0.0), -100.0, 100.0)
+    pan_y = _clamp(data.get("pan_y", 0.0), -100.0, 100.0)
+    anchor_x = _clamp(data.get("anchor_x", 0.5), 0.0, 1.0)
+    anchor_y = _clamp(data.get("anchor_y", 0.5), 0.0, 1.0)
+    preview_b64 = data.get("preview_b64")
+    if preview_b64 is not None and not isinstance(preview_b64, str):
+        preview_b64 = None
+    has_cam_prompt = "camera_prompt" in data and data.get("camera_prompt") is not None
+    custom_prompt = data.get("custom_prompt", data.get("camera_prompt"))
+    if custom_prompt is not None and not isinstance(custom_prompt, str):
+        custom_prompt = None
+    if "custom_prompt_edited" in data:
+        custom_prompt_edited = bool(data.get("custom_prompt_edited", False))
+    else:
+        custom_prompt_edited = bool(has_cam_prompt and isinstance(custom_prompt, str) and custom_prompt.strip())
+    draft_orientation = data.get("draft_orientation")
+    if draft_orientation is not None and not isinstance(draft_orientation, str):
+        draft_orientation = None
+    use_3d_ref = bool(data.get("use_3d_ref", False))
+    render_ref_b64 = data.get("render_ref_b64", data.get("ref_capture_b64"))
+    if render_ref_b64 is not None and not isinstance(render_ref_b64, str):
+        render_ref_b64 = None
+    depth_capture_b64 = data.get("depth_capture_b64")
+    if depth_capture_b64 is not None and not isinstance(depth_capture_b64, str):
+        depth_capture_b64 = None
+    raw_denoise = data.get("preview_3d_denoise", data.get("denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE))
+    preview_3d_denoise = prerender_utils.clamp_3d_denoise(raw_denoise)
+    return {
+        "skipped": skipped,
+        "horizontal": horizontal,
+        "vertical": vertical,
+        "zoom": zoom,
+        "pan_x": pan_x,
+        "pan_y": pan_y,
+        "anchor_x": anchor_x,
+        "anchor_y": anchor_y,
+        "preview_b64": preview_b64,
+        "custom_prompt_edited": custom_prompt_edited,
+        "custom_prompt": custom_prompt,
+        "draft_orientation": draft_orientation,
+        "use_3d_ref": use_3d_ref,
+        "render_ref_b64": render_ref_b64,
+        "depth_capture_b64": depth_capture_b64,
+        "preview_3d_denoise": preview_3d_denoise,
+    }
 
 # Thresholds matching build_camera_prompt photographic bins
 YAW_CHANGE_THRESHOLD_DEG = 10.0
@@ -126,34 +232,14 @@ def _register_routes() -> bool:
                     status=400,
                 )
 
-            skipped = bool(data.get("skipped", False))
-            horizontal = _clamp(data.get("horizontal", 0.0), -180.0, 180.0)
-            vertical = _clamp(data.get("vertical", 0.0), -60.0, 60.0)
-            zoom = _clamp(data.get("zoom", 0.0), -50.0, 50.0)
-            pan_x = _clamp(data.get("pan_x", 0.0), -100.0, 100.0)
-            pan_y = _clamp(data.get("pan_y", 0.0), -100.0, 100.0)
-            anchor_x = _clamp(data.get("anchor_x", 0.5), 0.0, 1.0)
-            anchor_y = _clamp(data.get("anchor_y", 0.5), 0.0, 1.0)
-            preview_b64 = data.get("preview_b64")
-            if preview_b64 is not None and not isinstance(preview_b64, str):
-                preview_b64 = None
-            custom_prompt_edited = bool(data.get("custom_prompt_edited", False))
-            custom_prompt = data.get("custom_prompt")
-            if custom_prompt is not None and not isinstance(custom_prompt, str):
-                custom_prompt = None
-            draft_orientation = data.get("draft_orientation")
-            if draft_orientation is not None and not isinstance(draft_orientation, str):
-                draft_orientation = None
-            use_3d_ref = bool(data.get("use_3d_ref", False))
-            render_ref_b64 = data.get("render_ref_b64")
-            if render_ref_b64 is not None and not isinstance(render_ref_b64, str):
-                render_ref_b64 = None
-            depth_capture_b64 = data.get("depth_capture_b64")
-            if depth_capture_b64 is not None and not isinstance(depth_capture_b64, str):
-                depth_capture_b64 = None
-            preview_3d_denoise = prerender_utils.clamp_3d_denoise(
-                data.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)
-            )
+            parsed = _parse_angle_payload(data)
+            skipped = parsed["skipped"]
+            horizontal = parsed["horizontal"]
+            vertical = parsed["vertical"]
+            zoom = parsed["zoom"]
+            pan_x = parsed["pan_x"]
+            pan_y = parsed["pan_y"]
+            custom_prompt_edited = parsed["custom_prompt_edited"]
 
             with _state_lock:
                 state = _node_states.get(node_id)
@@ -162,24 +248,7 @@ def _register_routes() -> bool:
                         {"status": "error", "message": f"No waiting node id={node_id}"},
                         status=404,
                     )
-                state["result"] = {
-                    "skipped": skipped,
-                    "horizontal": horizontal,
-                    "vertical": vertical,
-                    "zoom": zoom,
-                    "pan_x": pan_x,
-                    "pan_y": pan_y,
-                    "anchor_x": anchor_x,
-                    "anchor_y": anchor_y,
-                    "preview_b64": preview_b64,
-                    "custom_prompt_edited": custom_prompt_edited,
-                    "custom_prompt": custom_prompt,
-                    "draft_orientation": draft_orientation,
-                    "use_3d_ref": use_3d_ref,
-                    "render_ref_b64": render_ref_b64,
-                    "depth_capture_b64": depth_capture_b64,
-                    "preview_3d_denoise": preview_3d_denoise,
-                }
+                state["result"] = parsed
                 state["resumed"] = True
                 state["pending_preview"] = None
                 state["event"].set()
@@ -196,6 +265,30 @@ def _register_routes() -> bool:
             logger.exception("[CameraAdjust] /camera_adjust/resume error: %s", exc)
             return web.json_response({"status": "error", "message": str(exc)}, status=500)
 
+    @routes.post("/camera_adjust/set_pending_angle")
+    async def _set_pending_angle(request):
+        try:
+            data = await request.json()
+            node_id = str(data.get("node_id", ""))
+            if not node_id:
+                return web.json_response(
+                    {"status": "error", "message": "Missing node_id"},
+                    status=400,
+                )
+            parsed = _parse_angle_payload(data)
+            with _state_lock:
+                _pending_angles[node_id] = parsed
+                has_last = node_id in _last_scenes
+            logger.info(
+                "[CameraAdjust] Stored one-shot pending angle for node %s (yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, pan=(%.0f%%,%.0f%%), skip=%s, cached=%s)",
+                node_id, parsed["horizontal"], parsed["vertical"], parsed["zoom"],
+                parsed["pan_x"], parsed["pan_y"], parsed["skipped"], has_last,
+            )
+            return web.json_response({"status": "ok", "node_id": node_id, "cached": has_last})
+        except Exception as exc:
+            logger.exception("[CameraAdjust] /camera_adjust/set_pending_angle error: %s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
     @routes.get("/camera_adjust/state")
     async def _state(request):
         node_id = request.query.get("node_id")
@@ -203,10 +296,19 @@ def _register_routes() -> bool:
             if not node_id:
                 return web.json_response({
                     "waiting_nodes": list(_node_states.keys()),
+                    "cached_nodes": list(_last_scenes.keys()),
                 })
-            state = _node_states.get(str(node_id))
+            nid = str(node_id)
+            state = _node_states.get(nid)
             if state is None:
-                return web.json_response({"waiting": False, "node_id": str(node_id)})
+                last = _last_scenes.get(nid)
+                return web.json_response({
+                    "waiting": False,
+                    "node_id": nid,
+                    "has_cached_scene": last is not None,
+                    "last_scene": dict(last) if last is not None else None,
+                    "has_pending_angle": nid in _pending_angles,
+                })
             payload = dict(state["payload"])
             payload["waiting"] = True
             return web.json_response(payload)
@@ -1256,6 +1358,12 @@ def _run_vlm_analysis(state: Dict[str, Any]) -> None:
         state["payload"]["scene_card"] = card
         state["payload"]["vlm_status"] = state["vlm_status"]
         state["payload"]["vlm_elapsed"] = elapsed
+    _scene_cache_update(
+        state.get("cache_key"),
+        scene_card=card,
+        vlm_status=state["vlm_status"],
+        vlm_elapsed=elapsed,
+    )
     logger.info(
         "[CameraAdjust] Node %s VLM draft analysis: %s in %.2fs%s",
         node_id, state["vlm_status"], elapsed,
@@ -1297,6 +1405,11 @@ def _run_sharp_splat(state: Dict[str, Any]) -> None:
                 "sharp_error": "",
             }
             payload.update(meta)
+        _scene_cache_update(
+            state.get("cache_key"),
+            splat_bytes=res["splat_bytes"],
+            splat_meta=dict(meta),
+        )
         _send_ws_event("camera_adjust.splat_ready", {"node_id": node_id, **meta})
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
@@ -1424,7 +1537,7 @@ class InteractiveCameraAdjust:
                     vlm_utils.list_available_vlm_models(),
                     {
                         "default": vlm_utils.VLM_MODEL_AUTO,
-                        "tooltip": "Choose the VLM used for draft scene analysis: Auto, built-in Qwen2.5-VL-3B-Instruct (transformers, zero-compile), any local HuggingFace VLM folder in models/LLM/, or any local GGUF + mmproj pair in models/LLM/GGUF/.",
+                        "tooltip": "Choose the VLM used for draft scene analysis: Auto, built-in Qwen2.5-VL-3B-Instruct (transformers, zero-compile), or any local HuggingFace VLM / GGUF + mmproj pair recursively discovered under models/LLM/.",
                     },
                 ),
             },
@@ -1488,14 +1601,71 @@ class InteractiveCameraAdjust:
             logger.info("[CameraAdjust] Node %s bypassed (pass-through).", node_id)
             return (image, image, zero_depth, sp_clean, 1)
 
-        # Resolve depth map (Auto / External / Off with graceful 2.5D fallback)
-        resolved_depth, depth_source = resolve_depth_map(
-            image=image,
-            depth_mode=depth_mode,
-            external_depth=depth_map,
-        )
+        vlm_norm = vlm_utils.normalize_vlm_mode(vlm_mode)
+        vlm_model_str = str(vlm_model or vlm_utils.VLM_MODEL_AUTO)
+        p3d_norm = sharp_utils.normalize_preview_3d_mode(preview_3d_mode)
+        want_sharp = (p3d_norm == sharp_utils.PREVIEW_3D_SHARP)
+
+        image_sha256 = _compute_image_sha256(image)
+        cache_key = (image_sha256, depth_mode, p3d_norm, vlm_norm, vlm_model_str, scene_prompt)
+        cached = _scene_cache_get(cache_key)
+
+        # Resolve depth map (0.0s from LRU cache on same Pass 1 image)
+        if cached is not None and "depth_tensor" in cached:
+            resolved_depth = cached["depth_tensor"]
+            depth_source = cached.get("depth_source", "cached")
+            depth_data_uri = cached.get("depth_b64", "")
+            logger.info("[CameraAdjust] Node %s cache HIT for depth_map (%s)", node_id, depth_source)
+        else:
+            resolved_depth, depth_source = resolve_depth_map(
+                image=image,
+                depth_mode=depth_mode,
+                external_depth=depth_map,
+            )
+            depth_data_uri = _depth_to_b64(resolved_depth, max_px=512) if resolved_depth is not None else ""
+            _scene_cache_update(
+                cache_key,
+                depth_tensor=resolved_depth,
+                depth_source=depth_source,
+                depth_b64=depth_data_uri,
+            )
         has_depth = resolved_depth is not None
         depth_out = resolved_depth if has_depth else zero_depth
+
+        # Check for a one-shot pending angle (from frontend "Render Angle" button)
+        with _state_lock:
+            pending_result = _pending_angles.pop(node_id, None)
+
+        if pending_result is not None:
+            cached_card = cached.get("scene_card") if cached else None
+            cached_vlm_status = cached.get("vlm_status", "off") if cached else "off"
+            cached_splat_meta = cached.get("splat_meta") if cached else None
+            with _state_lock:
+                _last_scenes[node_id] = {
+                    "image_sha256": image_sha256,
+                    "width": target_w,
+                    "height": target_h,
+                    "has_depth": has_depth,
+                    "depth_source": depth_source,
+                    "has_splat": bool(cached_splat_meta),
+                    "splat_meta": dict(cached_splat_meta) if cached_splat_meta else None,
+                    "scene_card": cached_card,
+                    "vlm_status": cached_vlm_status,
+                    "prompt_style": prompt_style,
+                    "scene_prompt": scene_prompt,
+                    "preview_3d_mode": p3d_norm,
+                    "vlm_mode": vlm_norm,
+                    "vlm_model": vlm_model_str,
+                }
+            logger.info(
+                "[CameraAdjust] Node %s consuming one-shot pending angle (no pause, cache_hit=%s, yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%)",
+                node_id, cached is not None, pending_result["horizontal"], pending_result["vertical"], pending_result["zoom"],
+            )
+            state = {"scene_card": cached_card, "pinned_image": None}
+            result = pending_result
+            _send_ws_event("camera_adjust.replayed", {"node_id": node_id, "cache_hit": cached is not None})
+        else:
+            result = None
 
         # Option 3 live preview availability (no rendering happens before the pause opens).
         live_mode = prerender_utils.normalize_live_mode(live_preview)
@@ -1515,117 +1685,148 @@ class InteractiveCameraAdjust:
         except (TypeError, ValueError):
             preview_size = prerender_utils.DEFAULT_PREVIEW_SIZE
 
-        # Prepare frontend payloads
-        preview_data_uri = _tensor_to_b64(image, max_px=800)
-        depth_data_uri = _depth_to_b64(resolved_depth, max_px=512) if has_depth else ""
+        if result is None:
+            # Prepare frontend payloads
+            preview_data_uri = _tensor_to_b64(image, max_px=800)
 
-        payload: Dict[str, Any] = {
-            "node_id": node_id,
-            "preview_image": preview_data_uri,
-            "depth_image": depth_data_uri,
-            "has_depth": has_depth,
-            "depth_source": depth_source,
-            "anchor_x": 0.5,
-            "anchor_y": 0.5,
-            "prompt_style": prompt_style,
-            "scene_prompt": scene_prompt,
-            "width": target_w,
-            "height": target_h,
-            "horizontal": 0.0,
-            "vertical": 0.0,
-            "zoom": 0.0,
-            "can_live_preview": can_live_preview,
-            "live_preview_mode": live_mode,
-            "live_preview_reason": live_reason,
-            "preview_size": preview_size,
-            "preview_steps": preview_steps,
-            "scene_card": None,
-            "vlm_mode": vlm_utils.normalize_vlm_mode(vlm_mode),
-            "vlm_status": "pending" if vlm_utils.normalize_vlm_mode(vlm_mode) != vlm_utils.VLM_OFF else "off",
-            "preview_3d_mode": sharp_utils.normalize_preview_3d_mode(preview_3d_mode),
-            "has_splat": False,
-            "splat_ready": False,
-            "splat_status": "pending" if sharp_utils.normalize_preview_3d_mode(preview_3d_mode) == sharp_utils.PREVIEW_3D_SHARP else "off",
-            "splat_count": 0,
-            "splat_total_count": 0,
-            "splat_bytes": 0,
-            "splat_focal_px": 0.0,
-            "splat_pivot_z": 0.0,
-            "sharp_time_s": 0.0,
-            "sharp_vram_gb": 0.0,
-            "sharp_dtype": "",
-            "sharp_error": "",
-        }
+            payload: Dict[str, Any] = {
+                "node_id": node_id,
+                "preview_image": preview_data_uri,
+                "depth_image": depth_data_uri,
+                "has_depth": has_depth,
+                "depth_source": depth_source,
+                "anchor_x": 0.5,
+                "anchor_y": 0.5,
+                "prompt_style": prompt_style,
+                "scene_prompt": scene_prompt,
+                "width": target_w,
+                "height": target_h,
+                "horizontal": 0.0,
+                "vertical": 0.0,
+                "zoom": 0.0,
+                "can_live_preview": can_live_preview,
+                "live_preview_mode": live_mode,
+                "live_preview_reason": live_reason,
+                "preview_size": preview_size,
+                "preview_steps": preview_steps,
+                "scene_card": None,
+                "vlm_mode": vlm_utils.normalize_vlm_mode(vlm_mode),
+                "vlm_status": "pending" if vlm_utils.normalize_vlm_mode(vlm_mode) != vlm_utils.VLM_OFF else "off",
+                "preview_3d_mode": sharp_utils.normalize_preview_3d_mode(preview_3d_mode),
+                "has_splat": False,
+                "splat_ready": False,
+                "splat_status": "pending" if sharp_utils.normalize_preview_3d_mode(preview_3d_mode) == sharp_utils.PREVIEW_3D_SHARP else "off",
+                "splat_count": 0,
+                "splat_total_count": 0,
+                "splat_bytes": 0,
+                "splat_focal_px": 0.0,
+                "splat_pivot_z": 0.0,
+                "sharp_time_s": 0.0,
+                "sharp_vram_gb": 0.0,
+                "sharp_dtype": "",
+                "sharp_error": "",
+            }
 
-        vlm_norm = vlm_utils.normalize_vlm_mode(vlm_mode)
-        p3d_norm = sharp_utils.normalize_preview_3d_mode(preview_3d_mode)
-        want_sharp = (p3d_norm == sharp_utils.PREVIEW_3D_SHARP)
+            cached_has_vlm = cached is not None and cached.get("vlm_status") in ("ready", "unavailable", "off")
+            cached_vlm_status = cached.get("vlm_status", "off") if cached_has_vlm else ("pending" if vlm_norm != vlm_utils.VLM_OFF else "off")
+            cached_card = cached.get("scene_card") if cached_has_vlm else None
+            cached_splat_bytes = cached.get("splat_bytes") if (cached and want_sharp) else None
+            cached_splat_meta = cached.get("splat_meta") if (cached and want_sharp and cached_splat_bytes) else None
+            if cached_splat_meta:
+                payload.update(cached_splat_meta)
+            if cached_has_vlm:
+                payload["scene_card"] = cached_card
+                payload["vlm_status"] = cached_vlm_status
+                payload["vlm_elapsed"] = cached.get("vlm_elapsed", 0.0)
 
-        event = threading.Event()
-        state: Dict[str, Any] = {
-            "event": event,
-            "wake_event": event,
-            "payload": payload,
-            "result": None,
-            "resumed": False,
-            "node_id": node_id,
-            "prompt_style": prompt_style,
-            "scene_prompt": scene_prompt,
-            "width": target_w,
-            "height": target_h,
-            "can_live_preview": can_live_preview,
-            "live_preview_reason": live_reason,
-            "preview_size": preview_size,
-            "preview_steps": preview_steps,
-            "pending_preview": None,
-            "rendering_request_id": None,
-            "latest_preview": None,
-            "preview_cache": {},
-            "draft_image": image,
-            "depth_mode": depth_mode,
-            "preview_depth_enabled": bool(has_depth) or depth_mode != "Off (2.5D Only)",
-            "latest_preview_tensor": None,
-            "latest_preview_meta": None,
-            "pinned_image": None,
-            "pinned_meta": None,
-            "pin_generation": 0,
-            "scene_card": None,
-            "draft_orientation": None,
-            "vlm_mode": vlm_norm,
-            "vlm_model": str(vlm_model or vlm_utils.VLM_MODEL_AUTO),
-            "vlm_status": "pending" if vlm_norm != vlm_utils.VLM_OFF else "off",
-            "vlm_pending": vlm_norm != vlm_utils.VLM_OFF,
-            "sharp_pending": want_sharp,
-            "splat_bytes": None,
-            "live_ctx": {
-                "model": model,
-                "clip": clip,
-                "vae": vae,
-                "negative": negative,
-                "image": image,
-            } if can_live_preview else None,
-        }
+            event = threading.Event()
+            state: Dict[str, Any] = {
+                "event": event,
+                "wake_event": event,
+                "payload": payload,
+                "result": None,
+                "resumed": False,
+                "node_id": node_id,
+                "prompt_style": prompt_style,
+                "scene_prompt": scene_prompt,
+                "width": target_w,
+                "height": target_h,
+                "can_live_preview": can_live_preview,
+                "live_preview_reason": live_reason,
+                "preview_size": preview_size,
+                "preview_steps": preview_steps,
+                "pending_preview": None,
+                "rendering_request_id": None,
+                "latest_preview": None,
+                "preview_cache": {},
+                "draft_image": image,
+                "depth_mode": depth_mode,
+                "preview_depth_enabled": bool(has_depth) or depth_mode != "Off (2.5D Only)",
+                "latest_preview_tensor": None,
+                "latest_preview_meta": None,
+                "pinned_image": None,
+                "pinned_meta": None,
+                "pin_generation": 0,
+                "cache_key": cache_key,
+                "scene_card": cached_card,
+                "draft_orientation": None,
+                "vlm_mode": vlm_norm,
+                "vlm_model": vlm_model_str,
+                "vlm_status": cached_vlm_status,
+                "vlm_pending": (vlm_norm != vlm_utils.VLM_OFF) and not cached_has_vlm,
+                "sharp_pending": want_sharp and (cached_splat_bytes is None),
+                "splat_bytes": cached_splat_bytes,
+                "live_ctx": {
+                    "model": model,
+                    "clip": clip,
+                    "vae": vae,
+                    "negative": negative,
+                    "image": image,
+                } if can_live_preview else None,
+            }
 
-        with _state_lock:
-            _node_states[node_id] = state
-
-        logger.info(
-            "[CameraAdjust] Node %s waiting for user input (depth=%s, %dx%d, live_preview=%s%s)…",
-            node_id, depth_source, target_w, target_h,
-            "on" if can_live_preview else "off",
-            f"/{live_mode}" if can_live_preview else (f" ({live_reason})" if live_reason else ""),
-        )
-        # Open the widget immediately: zero upfront pre-rendering.
-        _send_ws_event("camera_adjust.waiting", payload)
-
-        try:
-            result = _wait_for_user(state)
-        finally:
             with _state_lock:
-                state["splat_bytes"] = None
-                if _node_states.get(node_id) is state:
-                    _node_states.pop(node_id, None)
-            _send_ws_event("camera_adjust.resumed", {"node_id": node_id})
+                _node_states[node_id] = state
+                _last_scenes[node_id] = {
+                    "image_sha256": image_sha256,
+                    "width": target_w,
+                    "height": target_h,
+                    "has_depth": has_depth,
+                    "depth_source": depth_source,
+                    "has_splat": bool(cached_splat_meta),
+                    "splat_meta": dict(cached_splat_meta) if cached_splat_meta else None,
+                    "scene_card": cached_card,
+                    "vlm_status": cached_vlm_status,
+                    "prompt_style": prompt_style,
+                    "scene_prompt": scene_prompt,
+                    "preview_3d_mode": p3d_norm,
+                    "vlm_mode": vlm_norm,
+                    "vlm_model": vlm_model_str,
+                }
+
+            logger.info(
+                "[CameraAdjust] Node %s waiting for user input (depth=%s, %dx%d, live_preview=%s%s)…",
+                node_id, depth_source, target_w, target_h,
+                "on" if can_live_preview else "off",
+                f"/{live_mode}" if can_live_preview else (f" ({live_reason})" if live_reason else ""),
+            )
+            # Open the widget immediately: zero upfront pre-rendering.
+            _send_ws_event("camera_adjust.waiting", payload)
+
+            try:
+                result = _wait_for_user(state)
+            finally:
+                with _state_lock:
+                    # Update last_scenes with any freshly completed VLM/SHARP metadata before releasing state
+                    if node_id in _last_scenes:
+                        _last_scenes[node_id]["scene_card"] = state.get("scene_card")
+                        _last_scenes[node_id]["vlm_status"] = state.get("vlm_status", "off")
+                        if state["payload"].get("splat_ready"):
+                            _last_scenes[node_id]["has_splat"] = True
+                    state["splat_bytes"] = None
+                    if _node_states.get(node_id) is state:
+                        _node_states.pop(node_id, None)
+                _send_ws_event("camera_adjust.resumed", {"node_id": node_id})
 
         skipped = bool(result.get("skipped", False))
         horizontal = _clamp(result.get("horizontal", 0.0), -180.0, 180.0)

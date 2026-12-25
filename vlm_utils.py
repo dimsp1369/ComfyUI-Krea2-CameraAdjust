@@ -109,25 +109,23 @@ def normalize_orientation(value: Any) -> Optional[str]:
 # GGUF + mmproj discovery
 # ---------------------------------------------------------------------------
 _QUANT_SUFFIX_RE = re.compile(
-    r"[\._-](?:i?q\d(?:_[a-z0-9]+)*|bf16|f16|f32|fp16|fp32|mxfp4(?:_moe)?)$", re.IGNORECASE
+    r"[\._-](?:ud|dw|i?q\d(?:_[a-z0-9]+)*|bf16|f16|f32|fp16|fp32|mxfp4(?:_moe)?)$", re.IGNORECASE
 )
 _SIZE_RE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*b(?![a-z])", re.IGNORECASE)
+_SKIP_WALK_DIRS = {".cache", ".git", "__pycache__"}
 
 
 def _default_llm_root() -> Optional[str]:
-    try:
-        import folder_paths  # type: ignore
-
-        base = getattr(folder_paths, "models_dir", None)
-        if base:
-            return os.path.join(base, "LLM", "GGUF")
-    except Exception:
-        pass
-    return None
+    roots = _default_llm_roots()
+    for r in roots:
+        if os.path.isdir(r):
+            return r
+    return roots[0] if roots else None
 
 
 def _is_mmproj(path: str) -> bool:
-    return "mmproj" in os.path.basename(path).lower()
+    bn = os.path.basename(path).lower()
+    return bn.endswith(".mmproj") or "mmproj" in bn
 
 
 def family_key(path: str) -> str:
@@ -163,9 +161,14 @@ def model_size_b(path: str) -> float:
 
 def _list_gguf(root: str) -> List[str]:
     found: List[str] = []
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and d.lower() not in _SKIP_WALK_DIRS
+        )
         for fn in filenames:
-            if fn.lower().endswith(".gguf"):
+            low = fn.lower()
+            if low.endswith(".gguf") or low.endswith(".mmproj"):
                 found.append(os.path.join(dirpath, fn))
     return sorted(found)
 
@@ -174,33 +177,59 @@ def _norm_dir(p: str) -> str:
     return os.path.normcase(os.path.abspath(p))
 
 
+def _family_similarity(a: str, b: str) -> int:
+    """Longest common prefix length between two family keys."""
+    n = 0
+    while n < min(len(a), len(b)) and a[n] == b[n]:
+        n += 1
+    return n
+
+
+def _is_generic_mmproj(path: str) -> bool:
+    fk = family_key(path)
+    return fk in ("", "model", "vision", "clip", "bf16", "f16", "f32", "fp16", "fp32", "q8_0")
+
+
 def _match_mmproj(model: str, mmprojs: List[str]) -> Optional[str]:
-    """Find the mmproj for a model: same folder first, then family-name match anywhere under the root."""
+    """Find the mmproj for a model: same dir -> parent dir -> sibling dir -> anywhere under root."""
     if not mmprojs:
         return None
     fam = family_key(model)
     mdir = _norm_dir(os.path.dirname(model))
     parent = _norm_dir(os.path.dirname(os.path.dirname(model)))
 
+    # 1. Same directory first
     same_dir = [m for m in mmprojs if _norm_dir(os.path.dirname(m)) == mdir]
     if same_dir:
-        exact = [m for m in same_dir if family_key(m) == fam]
+        exact = [m for m in same_dir if fam and family_key(m) == fam]
         if exact:
             return exact[0]
         if len(same_dir) == 1:
             return same_dir[0]
-
-        def common(m: str) -> int:
-            a, b = family_key(m), fam
-            n = 0
-            while n < min(len(a), len(b)) and a[n] == b[n]:
-                n += 1
-            return n
-
-        best = max(same_dir, key=common)
-        if common(best) >= 4:
+        best = max(same_dir, key=lambda m: _family_similarity(family_key(m), fam))
+        if _family_similarity(family_key(best), fam) >= 4:
             return best
+        generic = [m for m in same_dir if _is_generic_mmproj(m)]
+        if generic:
+            return generic[0]
 
+    # 2. Parent directory (exact/prefix family match, then sole generic mmproj in parent)
+    parent_dir = [m for m in mmprojs if _norm_dir(os.path.dirname(m)) == parent]
+    if parent_dir:
+        p_exact = [m for m in parent_dir if fam and family_key(m) == fam]
+        if p_exact:
+            return p_exact[0]
+        p_pref = [
+            m for m in parent_dir
+            if fam and family_key(m) and (family_key(m).startswith(fam) or fam.startswith(family_key(m)))
+        ]
+        if p_pref:
+            return sorted(p_pref, key=lambda m: (-_family_similarity(family_key(m), fam), len(m), m))[0]
+        p_generic = [m for m in parent_dir if _is_generic_mmproj(m)]
+        if len(p_generic) == 1:
+            return p_generic[0]
+
+    # 3. Sibling directories (or anywhere under root) matched by family name
     if not fam:
         return None
     family_matches = [m for m in mmprojs if family_key(m) == fam]
@@ -214,35 +243,47 @@ def _match_mmproj(model: str, mmprojs: List[str]) -> Optional[str]:
 
     def rank(m: str) -> Tuple[int, int, str]:
         d = _norm_dir(os.path.dirname(m))
-        near = 0 if d == parent else (1 if _norm_dir(os.path.dirname(d)) == parent else 2)
+        if d == parent:
+            near = 0
+        elif _norm_dir(os.path.dirname(d)) == parent:
+            near = 1
+        else:
+            near = 2
         return (near, len(m), m)
 
     return sorted(family_matches, key=rank)[0]
 
 
 def discover_vlm_pairs(root: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Discover local VLM (GGUF model + mmproj) pairs under <models>/LLM/GGUF.
+    """Discover local VLM (GGUF model + mmproj) pairs recursively under <models>/LLM/.
 
-    Returns [{"name", "model", "mmproj", "size_b"}] sorted fastest-first
+    Returns [{"name", "rel_path", "model", "mmproj", "size_b"}] sorted fastest-first
     (3-5B models, then smaller ones, then up to 10B, then unknown size, then larger).
     """
-    root = root or _default_llm_root()
-    if not root or not os.path.isdir(root):
-        return []
-    files = _list_gguf(root)
-    mmprojs = [f for f in files if _is_mmproj(f)]
-    models = [f for f in files if not _is_mmproj(f)]
     pairs: List[Dict[str, Any]] = []
-    for m in models:
-        mm = _match_mmproj(m, mmprojs)
-        if not mm:
+    seen_models = set()
+    for scan_root in _default_llm_roots(root):
+        if not scan_root or not os.path.isdir(scan_root):
             continue
-        pairs.append({
-            "name": os.path.splitext(os.path.basename(m))[0],
-            "model": m,
-            "mmproj": mm,
-            "size_b": model_size_b(m),
-        })
+        files = _list_gguf(scan_root)
+        mmprojs = [f for f in files if _is_mmproj(f)]
+        models = [f for f in files if not _is_mmproj(f)]
+        for m in models:
+            mk = _norm_dir(m)
+            if mk in seen_models:
+                continue
+            mm = _match_mmproj(m, mmprojs)
+            if not mm:
+                continue
+            seen_models.add(mk)
+            rel = os.path.relpath(m, scan_root).replace(os.sep, "/")
+            pairs.append({
+                "name": os.path.splitext(os.path.basename(m))[0],
+                "rel_path": rel,
+                "model": m,
+                "mmproj": mm,
+                "size_b": model_size_b(m),
+            })
 
     def auto_rank(p: Dict[str, Any]) -> Tuple[int, float, str]:
         s = float(p.get("size_b") or 0.0)
@@ -263,35 +304,36 @@ def discover_vlm_pairs(root: Optional[str] = None) -> List[Dict[str, Any]]:
 
 
 def _default_llm_roots(root: Optional[str] = None) -> List[str]:
-    """Return candidate ComfyUI/models/LLM directories (parent of GGUF/)."""
+    """Return candidate ComfyUI/models/LLM (and llm/) directories.
+
+    When an explicit root is provided, only that root is scanned (isolated for tests/CLI).
+    """
     roots: List[str] = []
     if root:
-        norm = os.path.normpath(root)
-        roots.append(norm)
-        # If caller passed .../models/LLM/GGUF, also inspect its parent .../models/LLM
-        if os.path.basename(norm).lower() == "gguf":
-            parent = os.path.dirname(norm)
-            if parent:
-                roots.append(parent)
-    try:
-        import folder_paths  # type: ignore
+        roots.append(os.path.normpath(root))
+    else:
+        try:
+            import folder_paths  # type: ignore
 
-        if hasattr(folder_paths, "get_folder_paths"):
-            for key in ("LLM", "llm", "text_encoders"):
-                try:
-                    for p in folder_paths.get_folder_paths(key) or []:
-                        if p and os.path.isdir(p) and key.lower() == "llm":
-                            roots.append(os.path.normpath(p))
-                except Exception:
-                    pass
-        md = getattr(folder_paths, "models_dir", None)
-        if md:
-            roots.append(os.path.normpath(os.path.join(md, "LLM")))
-    except Exception:
-        pass
-    if not roots:
-        here = os.path.dirname(os.path.abspath(__file__))
-        roots.append(os.path.normpath(os.path.join(here, "..", "..", "models", "LLM")))
+            if hasattr(folder_paths, "get_folder_paths"):
+                for key in ("LLM", "llm"):
+                    try:
+                        for p in folder_paths.get_folder_paths(key) or []:
+                            if p and os.path.isdir(p):
+                                roots.append(os.path.normpath(p))
+                    except Exception:
+                        pass
+            md = getattr(folder_paths, "models_dir", None)
+            if md:
+                roots.append(os.path.normpath(os.path.join(md, "LLM")))
+                roots.append(os.path.normpath(os.path.join(md, "llm")))
+        except Exception:
+            pass
+        if not roots:
+            here = os.path.dirname(os.path.abspath(__file__))
+            models_fallback = os.path.normpath(os.path.join(here, "..", "..", "models"))
+            roots.append(os.path.join(models_fallback, "LLM"))
+            roots.append(os.path.join(models_fallback, "llm"))
     dedup: List[str] = []
     seen = set()
     for r in roots:
@@ -346,7 +388,10 @@ def _is_hf_vlm_dir(dirpath: str) -> bool:
     if any(k in archs or k in mtype for k in _HF_VLM_KEYWORDS):
         return True
     has_preproc = os.path.isfile(os.path.join(dirpath, "preprocessor_config.json"))
+    has_chat_tmpl = any(fn.lower().startswith("chat_template") for fn in entries)
     if has_preproc and ("vision" in mtype or "vl" in mtype or "vision_config" in cfg):
+        return True
+    if has_chat_tmpl and ("vision_config" in cfg or "vl" in mtype or "vision" in mtype):
         return True
     return False
 
@@ -355,7 +400,7 @@ def discover_hf_vlm_models(root: Optional[str] = None) -> List[Dict[str, Any]]:
     """Discover local HuggingFace VLM directories under ComfyUI/models/LLM/."""
     found: List[Dict[str, Any]] = []
     seen = set()
-    skip_dirs = {"gguf", "prompts", ".cache", "__pycache__"}
+    skip_dirs = {"prompts", ".cache", ".git", "__pycache__"}
     for llm_root in _default_llm_roots(root):
         if not os.path.isdir(llm_root):
             continue
@@ -366,7 +411,7 @@ def discover_hf_vlm_models(root: Optional[str] = None) -> List[Dict[str, Any]]:
                 d for d in dirnames
                 if not d.startswith(".") and d.lower() not in skip_dirs
             )
-            if depth >= 3:
+            if depth >= 5:
                 dirnames[:] = []
             if depth == 0:
                 continue
@@ -408,16 +453,99 @@ def discover_vlm_catalog(root: Optional[str] = None) -> List[Dict[str, Any]]:
             catalog[0]["path"] = hf["path"]
             continue
         catalog.append(hf)
-    for pair in discover_vlm_pairs(root):
+    pairs = discover_vlm_pairs(root)
+    name_counts: Dict[str, int] = {}
+    for p in pairs:
+        name_counts[p["name"]] = name_counts.get(p["name"], 0) + 1
+    for pair in pairs:
+        if name_counts.get(pair["name"], 0) > 1 and pair.get("rel_path"):
+            disp = os.path.splitext(pair["rel_path"])[0]
+        else:
+            disp = pair["name"]
         catalog.append({
-            "label": f"{VLM_GGUF_PREFIX}{pair['name']}",
+            "label": f"{VLM_GGUF_PREFIX}{disp}",
             "name": pair["name"],
+            "rel_path": pair.get("rel_path", pair["name"]),
             "model": pair["model"],
             "mmproj": pair["mmproj"],
             "backend": "gguf",
             "size_b": pair.get("size_b", 0.0),
         })
     return catalog
+
+
+def resolve_vlm_model(vlm_model: str, root: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Resolve a dropdown label, relative path, stem name, or absolute path to a catalog entry."""
+    raw = str(vlm_model or "").strip()
+    if not raw or raw == VLM_MODEL_AUTO:
+        return None
+    if raw == VLM_BUILTIN_LABEL:
+        return {
+            "label": VLM_BUILTIN_LABEL,
+            "name": VLM_BUILTIN_LOCAL_DIRNAME,
+            "repo_id": VLM_BUILTIN_REPO_ID,
+            "backend": "transformers",
+            "builtin": True,
+            "size_b": 3.0,
+        }
+
+    catalog = discover_vlm_catalog(root)
+    # 1. Exact dropdown label match
+    for entry in catalog:
+        if entry["label"] == raw:
+            return entry
+
+    # 2. Normalized prefix/slash match (rel_path, stem name, stripped GGUF:/HF: prefix)
+    norm_raw = raw.replace("\\", "/").strip()
+    stripped = norm_raw
+    for pfx in (VLM_GGUF_PREFIX, VLM_HF_PREFIX):
+        if stripped.startswith(pfx):
+            stripped = stripped[len(pfx):].strip()
+    stripped_noext = os.path.splitext(stripped)[0].lower()
+    stripped_low = stripped.lower()
+
+    for entry in catalog:
+        rel = str(entry.get("rel_path") or entry.get("name") or "").replace("\\", "/").lower()
+        rel_noext = os.path.splitext(rel)[0]
+        name_low = str(entry.get("name") or "").lower()
+        if stripped_low in (rel, rel_noext, name_low) or stripped_noext in (rel_noext, name_low):
+            return entry
+
+    # 3. Raw absolute path or relative path under any LLM root
+    candidates: List[str] = []
+    if os.path.isabs(raw):
+        candidates.append(os.path.normpath(raw))
+    else:
+        for llm_root in _default_llm_roots(root):
+            candidates.append(os.path.normpath(os.path.join(llm_root, stripped)))
+    for cand in candidates:
+        if os.path.isdir(cand) and _is_hf_vlm_dir(cand):
+            return {
+                "label": f"{VLM_HF_PREFIX}{os.path.basename(cand)}",
+                "name": os.path.basename(cand),
+                "path": cand,
+                "backend": "transformers",
+                "size_b": model_size_b(cand),
+            }
+        if os.path.isfile(cand) and cand.lower().endswith(".gguf") and not _is_mmproj(cand):
+            search_dirs = [os.path.dirname(cand), os.path.dirname(os.path.dirname(cand))]
+            mmprojs: List[str] = []
+            for sd in search_dirs:
+                if sd and os.path.isdir(sd):
+                    mmprojs.extend(f for f in _list_gguf(sd) if _is_mmproj(f))
+            mm = _match_mmproj(cand, mmprojs)
+            if mm:
+                stem = os.path.splitext(os.path.basename(cand))[0]
+                return {
+                    "label": f"{VLM_GGUF_PREFIX}{stem}",
+                    "name": stem,
+                    "rel_path": cand.replace("\\", "/"),
+                    "model": cand,
+                    "mmproj": mm,
+                    "backend": "gguf",
+                    "size_b": model_size_b(cand),
+                }
+    return None
 
 
 def list_available_vlm_models(root: Optional[str] = None) -> List[str]:
@@ -973,13 +1101,14 @@ def analyze_draft_viewpoint(
     if not selected:
         selected = VLM_MODEL_AUTO
 
-    # Explicit user model choice
+    # Explicit user model choice (supports dropdown labels, relative paths, and absolute paths)
     if selected != VLM_MODEL_AUTO:
         if selected == VLM_BUILTIN_LABEL:
             return _try_builtin_transformers(image_tensor, scene_prompt, root)
-        catalog = discover_vlm_catalog(root)
-        match = next((e for e in catalog if e["label"] == selected), None)
+        match = resolve_vlm_model(selected, root=root)
         if match is not None:
+            if match.get("builtin"):
+                return _try_builtin_transformers(image_tensor, scene_prompt, root)
             if match["backend"] == "transformers":
                 src = match.get("path") or _resolve_builtin_model_source(root)
                 pil_img = _image_to_pil(image_tensor)
