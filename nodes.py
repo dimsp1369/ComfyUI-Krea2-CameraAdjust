@@ -552,6 +552,91 @@ def _join_clauses(clauses) -> str:
 # ---------------------------------------------------------------------------
 SCENE_AWARE_MIN_YAW_DEG = 10.0
 TOP_DETAILS_MIN_PITCH_DEG = 25.0
+LARGE_ORBIT_YAW_DEG = 90.0
+REVERSE_ANGLE_YAW_DEG = 115.0
+
+_ROTATION_DROP_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:eyes?|eyebrows?|eyelashes?|smirk(?:ing)?|smil(?:e|ing)|grin(?:ning)?|"
+    r"expression|cheekbones?|cheeks?|lips?|mouth|nose|jaw(?:line)?|chin|forehead|"
+    r"facial|face|gazing|staring|glancing|looking\s+(?:at|out|over|into|toward|ahead)|"
+    r"foreground|background|midground|16:9|9:16|4:3|front\s+view|straight-on|"
+    r"facing\s+(?:the\s+)?(?:camera|forward)|wide\s+cinematic|shot\s+description)\b"
+    r")",
+    re.IGNORECASE,
+)
+_SECTION_HEADER_ONLY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 &/-]{0,30}:\s*$")
+_FACE_TOKEN_RE = re.compile(
+    r"\b(?:eyes?|eyebrows?|eyelashes?|smirk(?:ing)?|smil(?:e|ing)|grin(?:ning)?|"
+    r"cheekbones?|facial|implants?|expression|gazing|staring)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_face_clauses(text: str) -> str:
+    """Remove any stray face/expression tokens from rear/opposite-side feature snippets."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    parts = [p.strip() for p in re.split(r"[,;]+", s) if p.strip()]
+    kept = [p for p in parts if not _FACE_TOKEN_RE.search(p)]
+    return ", ".join(kept).strip()
+
+
+def sanitize_scene_prompt_for_rotation(
+    scene_prompt: str,
+    yaw: float,
+    scene_card: Optional[Dict[str, Any]] = None,
+    style_summary: str = "",
+) -> str:
+    """Return viewpoint-safe scene details for the given yaw angle.
+
+    For |yaw| < 90° preserves existing strip_camera_conflicts() behavior verbatim.
+    For |yaw| >= 90° prefers VLM style_summary (filtered if needed) or drops clauses
+    referencing facial features/expressions, framing, or fixed foreground/background locks.
+    """
+    yaw_abs = abs(float(yaw))
+    base = strip_camera_conflicts(scene_prompt) if scene_prompt else ""
+    if yaw_abs < LARGE_ORBIT_YAW_DEG:
+        return base
+
+    eff_style = (style_summary or "").strip() or _card_text(scene_card, "style_summary", "")
+    source = eff_style if eff_style else base
+    if not source:
+        return ""
+
+    out_lines = []
+    for raw_line in source.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Separate glued section labels like "scale.Girl description:" before filtering
+        line = re.sub(r"([.!?])([A-Z][a-z]+(?:\s+[a-zA-Z]+){0,2}:)", r"\1 \2", line)
+        # Strip leading text-only section label like "Girl description:" (no digits so 16:9 stays intact for dropping)
+        header_match = re.match(r"^([A-Za-z][A-Za-z &/-]{0,28}:)\s*(.*)$", line)
+        if header_match:
+            line = header_match.group(2).strip()
+            if not line:
+                continue
+        # Split into sentences and comma/semicolon clauses, keeping only rotation-safe pieces
+        kept_clauses = []
+        for sent in re.split(r"(?<=[.!?])\s+", line):
+            sent = re.sub(r"^[A-Za-z][A-Za-z &/-]{0,28}:\s*", "", sent).strip()
+            s = sent.strip().rstrip(".")
+            if not s:
+                continue
+            for clause in re.split(r"[,;]+", s):
+                c = re.sub(r"\s+", " ", clause).strip()
+                if not c or _SECTION_HEADER_ONLY_RE.match(c):
+                    continue
+                if _ROTATION_DROP_CLAUSE_RE.search(c):
+                    continue
+                kept_clauses.append(c)
+        if kept_clauses:
+            out_lines.append(", ".join(kept_clauses))
+    cleaned = ". ".join(out_lines)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.;:")
+    return cleaned
 
 
 def wrap180(x: float) -> float:
@@ -588,8 +673,10 @@ def scene_view_phrase(target_az: float, scene_card: Optional[Dict[str, Any]]) ->
     """Describe the resulting view of the subject for a target azimuth. Returns (phrase, is_rear)."""
     subject = _card_text(scene_card, "subject", "subject")
     front = _card_text(scene_card, "front_details", "its front")
-    rear = _card_text(scene_card, "rear_details", "its back side")
+    rear = _strip_face_clauses(_card_text(scene_card, "rear_details", "its back side")) or "its back side"
     side = _card_text(scene_card, "side_details", "its side profile")
+    secondary = _card_text(scene_card, "secondary_objects", "")
+    opposite = _strip_face_clauses(_card_text(scene_card, "opposite_side", ""))
     a = abs(target_az)
     if a < 22.5:
         return f"straight-on front view of the {subject}, showing {front}", False
@@ -598,15 +685,27 @@ def scene_view_phrase(target_az: float, scene_card: Optional[Dict[str, Any]]) ->
         return f"front three-quarter view from the {where} of the {subject}, showing {front} and {side}", False
     if a < 112.5:
         where = "right" if target_az > 0 else "left"
+        if secondary:
+            return f"full side profile view from the {where} of both the {subject} and {secondary}, showing {side}", False
         return f"full side profile view from the {where} of the {subject}, showing {side}", False
+    # Rear views: zero pink-elephant negation of front_details (never leak eyes/smirk/face details).
+    if opposite:
+        opp_clause = f", exposing {opposite}"
+    elif secondary:
+        opp_clause = f", viewing the far opposite side of the {secondary}"
+    else:
+        opp_clause = ""
     if a < 157.5:
         where = "right" if target_az > 0 else "left"
         return (
-            f"rear three-quarter view from behind and to the {where} of the {subject}, showing {rear}, "
-            f"with the front ({front}) facing away from the camera"
+            f"rear three-quarter view from behind and to the {where} of the {subject}, "
+            f"seen strictly from behind with the face and front completely out of view, "
+            f"showing {rear}{opp_clause}"
         ), True
     return (
-        f"direct rear view from straight behind the {subject}, showing {rear}, with the front facing away from the camera"
+        f"direct rear view from straight behind the {subject}, "
+        f"seen strictly from behind with the face and front completely out of view, "
+        f"showing {rear}{opp_clause}"
     ), True
 
 
@@ -648,15 +747,15 @@ def build_camera_prompt(
     v_abs = abs(v)
     z_abs = abs(z)
     sp_original = (scene_prompt or "").strip()
-    # Drop framing / angle phrases that would contradict the requested camera move.
-    sp = strip_camera_conflicts(sp_original) if sp_original else ""
-
     clauses = []
 
     # Scene-aware view: when a VLM scene card (or a manual draft orientation) is known and the
     # camera orbits by at least 10°, describe the RESULTING view of the subject instead of a
-    # blind relative move.
+    # blind relative move. When draft_orientation='relative', ignore scene_card completely.
     orientation = _scene_card_orientation(scene_card, draft_orientation)
+    eff_card = scene_card if orientation is not None else None
+    subject = _card_text(eff_card, "subject", "subject")
+    secondary = _card_text(eff_card, "secondary_objects", "")
     scene_aware = orientation is not None and h_abs >= SCENE_AWARE_MIN_YAW_DEG
     is_rear_view = False
     if scene_aware:
@@ -665,20 +764,42 @@ def build_camera_prompt(
         view_phrase, is_rear_view = scene_view_phrase(target_az, scene_card)
         clauses.append(view_phrase)
 
+    is_reverse_angle = h_abs >= REVERSE_ANGLE_YAW_DEG or is_rear_view
+    target_phrase = f"the {subject} and {secondary}" if secondary else f"the {subject}"
+
+    # Whole-scene 3D orbit directive on large rotations so vehicles/objects & background rotate together
+    if scene_aware and is_reverse_angle:
+        if secondary:
+            clauses.append(
+                f"reverse-angle camera orbit: the camera has moved around the entire 3D scene to the far opposite side of {target_phrase}, "
+                f"reversing the vehicle/object orientation, left/right placement, and foreground/background perspective relative to the reference image"
+            )
+        else:
+            clauses.append(
+                f"reverse-angle camera orbit: the camera has moved around the entire 3D scene to the far opposite side of the {subject}, "
+                f"reversing left/right placement and foreground/background perspective relative to the reference image"
+            )
+    elif scene_aware and h_abs >= 65.0 and secondary:
+        clauses.append(
+            f"orbiting around both the {subject} and {secondary} so their angles rotate together with the scene"
+        )
+
     # Horizontal orbit (yaw) — relative to current viewpoint, zero raw degrees
     if not scene_aware and h_abs >= YAW_CHANGE_THRESHOLD_DEG:
         side = "right" if h > 0 else "left"
         if h_abs >= 155.0:
             clauses.append(
-                "move the camera to the opposite side of the scene, looking back from behind the current viewpoint"
+                "move the camera completely around to the opposite side of the entire 3D scene and all supporting objects, "
+                "viewing from behind with the foreground/background and left/right layout fully reversed"
             )
         elif h_abs >= 115.0:
             clauses.append(
-                f"orbit the camera far around to the {side} and behind the current viewpoint, looking back toward the scene"
+                f"orbit the camera far around to the {side} and behind the entire 3D scene and supporting objects, "
+                f"viewing their far opposite side with the face and front out of view and the background perspective reversed"
             )
         elif h_abs >= 70.0:
             clauses.append(
-                f"orbit the camera a quarter turn to the {side} around the subject"
+                f"orbit the camera a quarter turn to the {side} around both the main subject and supporting objects"
             )
         elif h_abs >= 35.0:
             clauses.append(
@@ -688,6 +809,9 @@ def build_camera_prompt(
             clauses.append(
                 f"move the camera slightly to the {side} around the scene"
             )
+
+    # Sanitize contradictory facial/framing/spatial-lock clauses on large rotations (|yaw| >= 90°).
+    sp = sanitize_scene_prompt_for_rotation(sp_original, h, scene_card=eff_card) if (sp_original or (h_abs >= LARGE_ORBIT_YAW_DEG and _card_text(eff_card, "style_summary", ""))) else ""
 
     # Vertical tilt / elevation (pitch)
     if v_abs >= PITCH_CHANGE_THRESHOLD_DEG:
@@ -755,21 +879,46 @@ def build_camera_prompt(
 
     style = _normalize_prompt_style(prompt_style)
     if style == "edit":
-        if is_rear_view:
-            # "exact same ... from the reference image" pulls Krea 2 back to the front of the draft.
-            subject = _card_text(scene_card, "subject", "subject")
-            keep = f"Keep the same {subject}, environment, lighting, colors, and visual style as the reference image."
+        if is_reverse_angle:
+            # Strong layout-override directive so Krea 2 re-renders the entire 3D scene viewpoint
+            # rather than keeping the subject/vehicle/city locked to the original framing.
+            keep_who = f"{subject} and {secondary}" if secondary else subject
+            keep = (
+                f"Keep the same identity, outfit or design details, materials, lighting, colors, and visual style of {keep_who}, "
+                f"while completely re-rendering the 3D camera viewpoint, vehicle/object angle, and reversed background layout — "
+                f"do not copy the reference image's original composition or keep the subject/object facing the same way."
+            )
+            base = f"{action}{anchor_note}. {keep}"
+            merged = f"{base} Style & environment details: {sp}" if sp else base
+        elif h_abs >= LARGE_ORBIT_YAW_DEG:
+            keep = (
+                f"Keep the same {subject}, environment, lighting, colors, and visual style as the reference image, "
+                f"completely re-rendering the 3D camera viewpoint and object orientation rather than keeping the original composition."
+            )
+            base = f"{action}{anchor_note}. {keep}"
+            merged = f"{base} Preserve these scene details: {sp}" if sp else base
         else:
             keep = "Keep the exact same subject, environment, lighting, colors, and visual style from the reference image."
-        base = f"{action}{anchor_note}. {keep}"
-        merged = f"{base} Preserve these scene details: {sp}" if sp else base
+            base = f"{action}{anchor_note}. {keep}"
+            merged = f"{base} Preserve these scene details: {sp}" if sp else base
     else:
         base = f"{action}{anchor_note}"
         merged = f"{base}. Preserve: {sp}" if sp else base
 
-    # Long scene prompts dilute the camera instruction; repeat it briefly at the very end.
-    if sp and _word_count(sp) > LONG_SCENE_PROMPT_WORDS:
-        merged = f"{merged.rstrip()} Final camera instruction: {action}{anchor_note}."
+    # Concise closing camera lock (avoid repeating a bloated paragraph verbatim).
+    if sp and is_reverse_angle:
+        tail = merged.rstrip()
+        if tail and tail[-1] not in ".!?":
+            tail += "."
+        merged = (
+            f"{tail} Final camera instruction: reverse-angle view strictly from behind {target_phrase} "
+            f"with the face and front completely out of view, opposite side of the scene and reversed background perspective{anchor_note}."
+        )
+    elif sp and _word_count(sp) > LONG_SCENE_PROMPT_WORDS:
+        tail = merged.rstrip()
+        if tail and tail[-1] not in ".!?":
+            tail += "."
+        merged = f"{tail} Final camera instruction: {action}{anchor_note}."
     return merged
 
 

@@ -274,14 +274,16 @@ def test_scene_parity():
           not mism, mism[:2] if mism else "")
 
     car = nodes.build_camera_prompt(-92, 0, 0, scene_prompt="A sleek vintage red sports car", scene_card=CAR_CARD)
-    check("red car: front_angled_right + yaw -92 -> rear three-quarter from behind and to the left with rear_details",
-          car.startswith("Rear three-quarter view from behind and to the left of the vintage red sports car, showing glowing red taillights, rear bumper, trunk, rear windshield, with the front (")
-          and "Keep the same vintage red sports car, environment, lighting, colors, and visual style as the reference image." in car
+    check("red car: front_angled_right + yaw -92 -> rear three-quarter with zero pink-elephant front negation",
+          car.startswith("Rear three-quarter view from behind and to the left of the vintage red sports car, seen strictly from behind with the face and front completely out of view, showing glowing red taillights, rear bumper, trunk, rear windshield")
+          and "round headlights" not in car
+          and "facing away from the camera" not in car
+          and "reverse-angle camera orbit:" in car
           and "Keep the exact same" not in car,
           car)
     exp = {
         45: "Straight-on front view of the vintage red sports car, showing round headlights",
-        -135: "Direct rear view from straight behind the vintage red sports car, showing glowing red taillights",
+        -135: "Direct rear view from straight behind the vintage red sports car, seen strictly from behind with the face and front completely out of view, showing glowing red taillights",
         90: "Front three-quarter view from the right of the vintage red sports car",
     }
     for yaw, prefix in exp.items():
@@ -293,6 +295,95 @@ def test_scene_parity():
     check("manual 'Relative (No VLM)' falls back to relative orbit phrasing", rel.startswith("Orbit the camera a quarter turn to the left"), rel)
     noc = nodes.build_camera_prompt(-92, 0, 0)
     check("no scene card keeps Option 3 relative prompt", noc == rel, noc)
+
+    # New VLM whole-scene JSON fields (optional, backwards-compatible with 6-key cards)
+    rich_json = json.dumps({
+        "subject": "cyberpunk woman",
+        "draft_orientation": "facing_camera",
+        "secondary_objects": "sleek black cyberpunk sports car with blue underglow",
+        "front_details": "neon pink hair, glowing cyan eyes, smirk",
+        "rear_details": "short neon pink hair, cropped holographic jacket, black bodysuit, high-heeled boots, one hand on car",
+        "side_details": "cropped holographic jacket, sleek sports car profile",
+        "top_details": "cropped holographic jacket, short neon pink hair, sports car hood",
+        "opposite_side": "far opposite flank of the black cyberpunk sports car, back of the woman's head, shoulders, jacket, and boots",
+        "background_layout": "rainy neon megacity skyscrapers behind the car, wet reflective rooftop in front",
+        "style_summary": "short neon-pink hair, black synthetic leather bodysuit with neon green piping, cropped holographic jacket, sleek black sports car with blue underglow, rainy night neon blue magenta purple palette, atmospheric haze",
+    })
+    rich_card = vlm_utils.parse_scene_card(rich_json)
+    check("rich VLM schema parses all 4 new optional fields",
+          rich_card is not None
+          and rich_card.get("secondary_objects") == "sleek black cyberpunk sports car with blue underglow"
+          and "far opposite flank" in rich_card.get("opposite_side", "")
+          and "megacity" in rich_card.get("background_layout", "")
+          and "neon-pink hair" in rich_card.get("style_summary", ""),
+          rich_card)
+
+    cyber_sp = (
+        "Shot description:\n\n"
+        "wide cinematic 16:9 cyberpunk landscape, full body of the girl uncropped, sleek sports car in the foreground, "
+        "expansive megacity filling the entire background, rainy night atmosphere, strong depth and scale."
+        "Girl description:\n\n"
+        "24-year-old East Asian woman with short neon-pink hair, glowing cyan cybernetic eyes, chrome facial implants "
+        "along the cheekbones, pale skin with subtle glowing circuit tattoos, wearing a tight black synthetic leather "
+        "bodysuit with neon green piping, cropped holographic jacket, high-heeled combat boots, confident expression with a slight smirk."
+        "Environment description:\n\n"
+        "sprawling nighttime megacity, endless glass skyscrapers, heavy rain, dominant electric blue, magenta and purple neon palette."
+    )
+    rear_py = nodes.build_camera_prompt(-134, 35, -15, 0.3, 0.5, scene_prompt=cyber_sp, scene_card=rich_card, pan_y=-20)
+    low_r = rear_py.lower()
+    check("rear -134/+35 prompt has whole-scene opposite-side orbit & reversed perspective",
+          "reverse-angle camera orbit" in low_r
+          and "far opposite side of the cyberpunk woman and sleek black cyberpunk sports car" in low_r
+          and "reversed background layout" in low_r
+          and "far opposite flank" in low_r,
+          rear_py)
+    check("rear -134/+35 prompt leaks ZERO pink-elephant facial tokens (eyes/smirk/facial/cheekbones)",
+          all(tok not in low_r for tok in ("eyes", "smirk", "facial", "cheekbones", "gazing", "16:9", "in the foreground")),
+          rear_py)
+    check("rear -134/+35 prompt uses style_summary and has no double-period or missing period before Final",
+          "Style & environment details:" in rear_py
+          and "neon green piping" in low_r
+          and ". Final camera instruction:" in rear_py
+          and ".. Final" not in rear_py,
+          rear_py[-200:])
+
+    # Without VLM style_summary (fallback sanitization of raw scene_prompt)
+    rear_san = nodes.build_camera_prompt(-134, 35, -15, scene_prompt=cyber_sp, scene_card=None)
+    low_san = rear_san.lower()
+    check("VLM-off fallback strips face/framing/spatial locks from scene_prompt at -134 deg",
+          all(tok not in low_san for tok in ("eyes", "smirk", "facial", "cheekbones", "16:9", "in the foreground")),
+          rear_san)
+    check("small rotation (<90 deg) keeps raw scene_prompt behavior untouched",
+          "smirk" in nodes.build_camera_prompt(35, 0, 0, scene_prompt=cyber_sp).lower())
+
+    # Exact Python <-> JS parity on the new rich card + fallback cases
+    parity_cases = [
+        (-134, 35, -15, 0.3, 0.5, "Universal Edit (Preserve Scene)", cyber_sp, rich_card, None, 0, -20),
+        (-134, 35, -15, 0.5, 0.5, "Universal Edit (Preserve Scene)", cyber_sp, None, None, 0, -20),
+        (95, 0, 0, 0.5, 0.5, "Universal Edit (Preserve Scene)", cyber_sp, rich_card, None, 0, 0),
+        (-92, 0, 0, 0.5, 0.5, "Universal Edit (Preserve Scene)", "A red car", CAR_CARD, "relative", 0, 0),
+        (35, 0, 0, 0.5, 0.5, "Universal Edit (Preserve Scene)", cyber_sp, rich_card, None, 0, 0),
+    ]
+    js_script = (
+        "const fs = require('fs');\n"
+        "const src = fs.readFileSync('web/js/camera_adjust.js', 'utf8');\n"
+        "const s = src.indexOf('const YAW_EPS');\n"
+        "const e = src.indexOf('// WebGL Shader Sources');\n"
+        "const mod = new Function(src.slice(s, e) + '; return buildCameraPromptPreview;');\n"
+        "const bcp = mod();\n"
+        "const cases = " + json.dumps(parity_cases) + ";\n"
+        "console.log(JSON.stringify(cases.map(c => bcp(c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7],c[8],c[9],c[10]))));\n"
+    )
+    proc2 = subprocess.run(["node", "-e", js_script], cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), capture_output=True, text=True)
+    js_res2 = json.loads(proc2.stdout) if proc2.returncode == 0 else []
+    mism2 = []
+    for c, jp in zip(parity_cases, js_res2):
+        pp = nodes.build_camera_prompt(c[0], c[1], c[2], c[3], c[4], c[5], c[6], scene_card=c[7], draft_orientation=c[8], pan_x=c[9], pan_y=c[10])
+        if pp != jp:
+            mism2.append((c[0], pp, jp))
+    check("Python <-> JS exact parity on reverse-angle, rich card, sanitizer, and relative fallback",
+          proc2.returncode == 0 and not mism2, mism2[:1] if mism2 else proc2.stderr)
+
 
 
 # ---------------------------------------------------------------------------

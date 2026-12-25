@@ -111,6 +111,54 @@ const CAMERA_CONFLICT_RE = new RegExp(
     "gi"
 );
 const LONG_SCENE_PROMPT_WORDS = 80;
+const LARGE_ORBIT_YAW_DEG = 90.0;
+const REVERSE_ANGLE_YAW_DEG = 115.0;
+
+const ROTATION_DROP_CLAUSE_RE = /(?:\b(?:eyes?|eyebrows?|eyelashes?|smirk(?:ing)?|smil(?:e|ing)|grin(?:ning)?|expression|cheekbones?|cheeks?|lips?|mouth|nose|jaw(?:line)?|chin|forehead|facial|face|gazing|staring|glancing|looking\s+(?:at|out|over|into|toward|ahead)|foreground|background|midground|16:9|9:16|4:3|front\s+view|straight-on|facing\s+(?:the\s+)?(?:camera|forward)|wide\s+cinematic|shot\s+description)\b)/i;
+const SECTION_HEADER_ONLY_RE = /^[A-Za-z][A-Za-z0-9 &/-]{0,30}:\s*$/;
+const FACE_TOKEN_RE = /\b(?:eyes?|eyebrows?|eyelashes?|smirk(?:ing)?|smil(?:e|ing)|grin(?:ning)?|cheekbones?|facial|implants?|expression|gazing|staring)\b/i;
+
+function stripFaceClauses(text) {
+    const s = String(text || "").trim();
+    if (!s) return "";
+    return s.split(/[,;]+/).map((p) => p.trim()).filter((p) => p && !FACE_TOKEN_RE.test(p)).join(", ").trim();
+}
+
+function sanitizeScenePromptForRotation(scenePrompt, yaw, sceneCard = null, styleSummary = "") {
+    const yawAbs = Math.abs(Number(yaw) || 0);
+    const base = scenePrompt ? stripCameraConflicts(scenePrompt) : "";
+    if (yawAbs < LARGE_ORBIT_YAW_DEG) return base;
+
+    const effStyle = String(styleSummary || "").trim() || cardText(sceneCard, "style_summary", "");
+    const source = effStyle || base;
+    if (!source) return "";
+
+    const outLines = [];
+    for (const rawLine of source.split("\n")) {
+        let line = rawLine.trim();
+        if (!line) continue;
+        line = line.replace(/([.!?])([A-Z][a-z]+(?:\s+[a-zA-Z]+){0,2}:)/g, "$1 $2");
+        const headerMatch = line.match(/^([A-Za-z][A-Za-z &/-]{0,28}:)\s*(.*)$/);
+        if (headerMatch) {
+            line = headerMatch[2].trim();
+            if (!line) continue;
+        }
+        const keptClauses = [];
+        for (const rawSent of line.split(/(?<=[.!?])\s+/)) {
+            const sent = rawSent.replace(/^[A-Za-z][A-Za-z &/-]{0,28}:\s*/, "").trim();
+            const s = sent.replace(/\.+$/, "");
+            if (!s) continue;
+            for (const clause of s.split(/[,;]+/)) {
+                const c = clause.replace(/\s+/g, " ").trim();
+                if (!c || SECTION_HEADER_ONLY_RE.test(c)) continue;
+                if (ROTATION_DROP_CLAUSE_RE.test(c)) continue;
+                keptClauses.push(c);
+            }
+        }
+        if (keptClauses.length > 0) outLines.push(keptClauses.join(", "));
+    }
+    return outLines.join(". ").replace(/\s{2,}/g, " ").replace(/^[ ,.;:]+|[ ,.;:]+$/g, "");
+}
 
 function stripCameraConflicts(scenePrompt) {
     const text = typeof scenePrompt === "string" ? scenePrompt : "";
@@ -226,8 +274,10 @@ function cardText(sceneCard, key, fallback) {
 function sceneViewPhrase(targetAz, sceneCard) {
     const subject = cardText(sceneCard, "subject", "subject");
     const front = cardText(sceneCard, "front_details", "its front");
-    const rear = cardText(sceneCard, "rear_details", "its back side");
+    const rear = stripFaceClauses(cardText(sceneCard, "rear_details", "its back side")) || "its back side";
     const side = cardText(sceneCard, "side_details", "its side profile");
+    const secondary = cardText(sceneCard, "secondary_objects", "");
+    const opposite = stripFaceClauses(cardText(sceneCard, "opposite_side", ""));
     const a = Math.abs(targetAz);
     if (a < 22.5) return { phrase: `straight-on front view of the ${subject}, showing ${front}`, isRear: false };
     if (a < 67.5) {
@@ -236,17 +286,23 @@ function sceneViewPhrase(targetAz, sceneCard) {
     }
     if (a < 112.5) {
         const where = targetAz > 0 ? "right" : "left";
+        if (secondary) {
+            return { phrase: `full side profile view from the ${where} of both the ${subject} and ${secondary}, showing ${side}`, isRear: false };
+        }
         return { phrase: `full side profile view from the ${where} of the ${subject}, showing ${side}`, isRear: false };
     }
+    let oppClause = "";
+    if (opposite) oppClause = `, exposing ${opposite}`;
+    else if (secondary) oppClause = `, viewing the far opposite side of the ${secondary}`;
     if (a < 157.5) {
         const where = targetAz > 0 ? "right" : "left";
         return {
-            phrase: `rear three-quarter view from behind and to the ${where} of the ${subject}, showing ${rear}, with the front (${front}) facing away from the camera`,
+            phrase: `rear three-quarter view from behind and to the ${where} of the ${subject}, seen strictly from behind with the face and front completely out of view, showing ${rear}${oppClause}`,
             isRear: true,
         };
     }
     return {
-        phrase: `direct rear view from straight behind the ${subject}, showing ${rear}, with the front facing away from the camera`,
+        phrase: `direct rear view from straight behind the ${subject}, seen strictly from behind with the face and front completely out of view, showing ${rear}${oppClause}`,
         isRear: true,
     };
 }
@@ -259,11 +315,12 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
     const vAbs = Math.abs(vc);
     const zAbs = Math.abs(zc);
     const spOriginal = String(scenePrompt || "").trim();
-    const sp = spOriginal ? stripCameraConflicts(spOriginal) : "";
-
     const clauses = [];
 
     const orientation = sceneCardOrientation(sceneCard, draftOrientation);
+    const effCard = orientation !== null ? sceneCard : null;
+    const subject = cardText(effCard, "subject", "subject");
+    const secondary = cardText(effCard, "secondary_objects", "");
     const sceneAware = orientation !== null && hAbs >= SCENE_AWARE_MIN_YAW_DEG;
     let isRearView = false;
     if (sceneAware) {
@@ -274,20 +331,41 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
         clauses.push(view.phrase);
     }
 
+    const isReverseAngle = hAbs >= REVERSE_ANGLE_YAW_DEG || isRearView;
+    const targetPhrase = secondary ? `the ${subject} and ${secondary}` : `the ${subject}`;
+
+    if (sceneAware && isReverseAngle) {
+        if (secondary) {
+            clauses.push(
+                `reverse-angle camera orbit: the camera has moved around the entire 3D scene to the far opposite side of ${targetPhrase}, reversing the vehicle/object orientation, left/right placement, and foreground/background perspective relative to the reference image`
+            );
+        } else {
+            clauses.push(
+                `reverse-angle camera orbit: the camera has moved around the entire 3D scene to the far opposite side of the ${subject}, reversing left/right placement and foreground/background perspective relative to the reference image`
+            );
+        }
+    } else if (sceneAware && hAbs >= 65.0 && secondary) {
+        clauses.push(`orbiting around both the ${subject} and ${secondary} so their angles rotate together with the scene`);
+    }
+
     if (!sceneAware && hAbs >= YAW_EPS) {
         const side = hc > 0 ? "right" : "left";
         if (hAbs >= 155) {
-            clauses.push("move the camera to the opposite side of the scene, looking back from behind the current viewpoint");
+            clauses.push("move the camera completely around to the opposite side of the entire 3D scene and all supporting objects, viewing from behind with the foreground/background and left/right layout fully reversed");
         } else if (hAbs >= 115) {
-            clauses.push(`orbit the camera far around to the ${side} and behind the current viewpoint, looking back toward the scene`);
+            clauses.push(`orbit the camera far around to the ${side} and behind the entire 3D scene and supporting objects, viewing their far opposite side with the face and front out of view and the background perspective reversed`);
         } else if (hAbs >= 70) {
-            clauses.push(`orbit the camera a quarter turn to the ${side} around the subject`);
+            clauses.push(`orbit the camera a quarter turn to the ${side} around both the main subject and supporting objects`);
         } else if (hAbs >= 35) {
             clauses.push(`move the camera to the ${side} around the scene for a more angled viewpoint`);
         } else {
             clauses.push(`move the camera slightly to the ${side} around the scene`);
         }
     }
+
+    const sp = (spOriginal || (hAbs >= LARGE_ORBIT_YAW_DEG && cardText(effCard, "style_summary", "")))
+        ? sanitizeScenePromptForRotation(spOriginal, hc, effCard)
+        : "";
 
     if (vAbs >= PITCH_EPS) {
         if (vc > 0) {
@@ -349,17 +427,28 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
     if (isShort) {
         const base = `${action}${anchorNote}`;
         merged = sp ? `${base}. Preserve: ${sp}` : base;
+    } else if (isReverseAngle) {
+        const keepWho = secondary ? `${subject} and ${secondary}` : subject;
+        const keep = `Keep the same identity, outfit or design details, materials, lighting, colors, and visual style of ${keepWho}, while completely re-rendering the 3D camera viewpoint, vehicle/object angle, and reversed background layout — do not copy the reference image's original composition or keep the subject/object facing the same way.`;
+        const base = `${action}${anchorNote}. ${keep}`;
+        merged = sp ? `${base} Style & environment details: ${sp}` : base;
+    } else if (hAbs >= LARGE_ORBIT_YAW_DEG) {
+        const keep = `Keep the same ${subject}, environment, lighting, colors, and visual style as the reference image, completely re-rendering the 3D camera viewpoint and object orientation rather than keeping the original composition.`;
+        const base = `${action}${anchorNote}. ${keep}`;
+        merged = sp ? `${base} Preserve these scene details: ${sp}` : base;
     } else {
-        let keep = "Keep the exact same subject, environment, lighting, colors, and visual style from the reference image.";
-        if (isRearView) {
-            const subject = cardText(sceneCard, "subject", "subject");
-            keep = `Keep the same ${subject}, environment, lighting, colors, and visual style as the reference image.`;
-        }
+        const keep = "Keep the exact same subject, environment, lighting, colors, and visual style from the reference image.";
         const base = `${action}${anchorNote}. ${keep}`;
         merged = sp ? `${base} Preserve these scene details: ${sp}` : base;
     }
-    if (sp && wordCount(sp) > LONG_SCENE_PROMPT_WORDS) {
-        merged = `${merged.replace(/\s+$/, "")} Final camera instruction: ${action}${anchorNote}.`;
+    if (sp && isReverseAngle) {
+        let tail = merged.replace(/\s+$/, "");
+        if (tail && !/[.!?]$/.test(tail)) tail += ".";
+        merged = `${tail} Final camera instruction: reverse-angle view strictly from behind ${targetPhrase} with the face and front completely out of view, opposite side of the scene and reversed background perspective${anchorNote}.`;
+    } else if (sp && wordCount(sp) > LONG_SCENE_PROMPT_WORDS) {
+        let tail = merged.replace(/\s+$/, "");
+        if (tail && !/[.!?]$/.test(tail)) tail += ".";
+        merged = `${tail} Final camera instruction: ${action}${anchorNote}.`;
     }
     return merged;
 }

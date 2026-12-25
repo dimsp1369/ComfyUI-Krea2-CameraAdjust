@@ -53,7 +53,7 @@ ORIENTATIONS = list(ORIENTATION_AZIMUTH.keys())
 
 VLM_IMAGE_MAX_PX = 384
 VLM_N_CTX = 2048
-VLM_MAX_TOKENS = 420
+VLM_MAX_TOKENS = 620
 
 
 def normalize_vlm_mode(mode: Any) -> str:
@@ -272,19 +272,25 @@ def select_vlm_pair(pairs: List[Dict[str, Any]], mode: str) -> Optional[Dict[str
 # Prompt + JSON parsing
 # ---------------------------------------------------------------------------
 VLM_SYSTEM_PROMPT = (
-    "You are a precise visual analyst for a camera-control tool. Look at the image and "
-    "describe the MAIN subject and which way it is oriented relative to the camera. "
+    "You are a precise 3D visual analyst for a camera-orbit tool that moves a virtual camera "
+    "around the ENTIRE 3D scene (main subject, vehicles/supporting objects, and environment). "
+    "Describe the main subject, supporting objects, viewpoint orientation, opposite-side rear view, "
+    "spatial background layout, and a viewpoint-neutral style summary. "
     "Answer with ONLY one JSON object and nothing else."
 )
 
-VLM_USER_PROMPT = """Analyze the main subject of this image and return ONLY this JSON object:
+VLM_USER_PROMPT = """Analyze the entire 3D scene in this image and return ONLY this JSON object:
 {
-  "subject": "<short concrete noun phrase of the main subject, e.g. 'vintage red sports car'>",
+  "subject": "<short concrete noun phrase of the main subject, e.g. 'cyberpunk woman' or 'vintage red sports car'>",
   "draft_orientation": "<one label from the list below>",
+  "secondary_objects": "<main supporting vehicle/object/structure interacting with the subject, or empty string if none>",
   "front_details": "<4-8 words: what is visible from the FRONT of the subject>",
-  "rear_details": "<4-8 words: what would be visible from BEHIND the subject>",
+  "rear_details": "<4-8 words: ONLY what is genuinely visible from BEHIND the subject (back of head, hair, shoulders, jacket, boots, rear bumper, taillights) — NEVER mention eyes, face, smirk, or front-only details>",
   "side_details": "<4-8 words: what is visible from the SIDE profile>",
-  "top_details": "<4-8 words: what is visible from ABOVE>"
+  "top_details": "<4-8 words: what is visible from ABOVE>",
+  "opposite_side": "<8-18 words: what is visible when the camera orbits 180° to the FAR/OPPOSITE side of BOTH the subject and any supporting object/vehicle — NEVER mention eyes, face, expressions, smirk, or front-only details>",
+  "background_layout": "<8-16 words: spatial description of what sits behind vs in front of / around the subject in the draft, so opposite-side orbits can reverse left/right and foreground/background>",
+  "style_summary": "<12-30 words: concise VIEWPOINT-NEUTRAL summary of subject identity (hair color/cut, outfit, materials), supporting object design, lighting, color palette, and environment atmosphere — NEVER include facial expressions (eyes, smirk, smiling, gazing), shot framing (wide 16:9, close-up), or fixed foreground/background locks>"
 }
 
 "draft_orientation" MUST be exactly one of these 8 labels (left/right = sides of the IMAGE):
@@ -374,7 +380,7 @@ def parse_scene_card(text: Any) -> Optional[Dict[str, str]]:
     subject = _clean_text(lower.get("subject"), max_words=12)
     if not subject:
         return None
-    return {
+    card: Dict[str, str] = {
         "subject": subject,
         "draft_orientation": orientation,
         "front_details": _clean_text(lower.get("front_details")),
@@ -382,6 +388,18 @@ def parse_scene_card(text: Any) -> Optional[Dict[str, str]]:
         "side_details": _clean_text(lower.get("side_details")),
         "top_details": _clean_text(lower.get("top_details")),
     }
+    # Optional whole-scene fields (included when present so legacy 6-key cards stay compatible)
+    optional_limits = (
+        ("secondary_objects", 18),
+        ("opposite_side", 28),
+        ("background_layout", 24),
+        ("style_summary", 45),
+    )
+    for key, limit in optional_limits:
+        val = _clean_text(lower.get(key), max_words=limit)
+        if val:
+            card[key] = val
+    return card
 
 
 # ---------------------------------------------------------------------------
