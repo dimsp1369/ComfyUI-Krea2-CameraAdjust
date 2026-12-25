@@ -251,7 +251,7 @@ function sceneViewPhrase(targetAz, sceneCard) {
     };
 }
 
-function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, scenePrompt = "", sceneCard = null, draftOrientation = null) {
+function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, scenePrompt = "", sceneCard = null, draftOrientation = null, panX = 0, panY = 0) {
     const hc = Math.max(-180, Math.min(180, Number(h) || 0));
     const vc = Math.max(-60, Math.min(60, Number(v) || 0));
     const zc = Math.max(-50, Math.min(50, Number(z) || 0));
@@ -314,6 +314,19 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
             if (zAbs >= 25) clauses.push("pull the camera far back for a wide establishing shot");
             else clauses.push("pull the camera back for a wider medium-wide shot");
         }
+    }
+
+    const px = Math.max(-100, Math.min(100, Number(panX) || 0));
+    const py = Math.max(-100, Math.min(100, Number(panY) || 0));
+    if (Math.abs(px) >= 12) {
+        clauses.push(px > 0
+            ? "shift camera right, placing the subject toward the left side of the frame"
+            : "shift camera left, placing the subject toward the right side of the frame");
+    }
+    if (Math.abs(py) >= 12) {
+        clauses.push(py > 0
+            ? "shift camera upward, framing the subject lower in the frame"
+            : "shift camera downward, framing the subject higher in the frame");
     }
 
     if (clauses.length === 0) {
@@ -572,13 +585,27 @@ const LIVE_DEBOUNCE_MS = 450;
 const LIVE_POLL_MS = 700;
 const LIVE_NEUTRAL_EPS = 5.0;
 
-function isNeutralCamera(yaw, pitch, zoom) {
-    return Math.abs(yaw) < LIVE_NEUTRAL_EPS && Math.abs(pitch) < LIVE_NEUTRAL_EPS && Math.abs(zoom) < LIVE_NEUTRAL_EPS;
+const PAN_EPS = 2.0;
+
+function isNeutralCamera(yaw, pitch, zoom, panX = 0, panY = 0) {
+    return (
+        Math.abs(yaw) < LIVE_NEUTRAL_EPS
+        && Math.abs(pitch) < LIVE_NEUTRAL_EPS
+        && Math.abs(zoom) < LIVE_NEUTRAL_EPS
+        && Math.abs(panX) < PAN_EPS
+        && Math.abs(panY) < PAN_EPS
+    );
 }
 
 function sameCamera(a, b) {
     if (!a || !b) return false;
-    return Math.abs(a.yaw - b.yaw) < 0.51 && Math.abs(a.pitch - b.pitch) < 0.51 && Math.abs(a.zoom - b.zoom) < 0.51;
+    return (
+        Math.abs(a.yaw - b.yaw) < 0.51
+        && Math.abs(a.pitch - b.pitch) < 0.51
+        && Math.abs(a.zoom - b.zoom) < 0.51
+        && Math.abs((a.panX || 0) - (b.panX || 0)) < 0.51
+        && Math.abs((a.panY || 0) - (b.panY || 0)) < 0.51
+    );
 }
 
 const nodeControllers = new Set();
@@ -842,51 +869,67 @@ self.onmessage = (e) => {
 `;
 }
 
-function buildOpenCVOrbitView(yawDeg, pitchDeg, zoomPct, pivotZ) {
-    // Matches 2.5D Depth sign convention:
-    // +yaw orbits camera right (+X), +pitch elevates camera up (-Y in OpenCV),
-    // zoom=+50 moves closer to pivot (0, 0, pivotZ).
-    // At (0, 0, 0), camPos=(0,0,0), right=(1,0,0), down=(0,1,0), forward=(0,0,1) -> Identity!
+function buildOpenCVOrbitView(yawDeg, pitchDeg, zoomPct, pivot, panX = 0, panY = 0) {
+    // Zero-jump invariant 3D orbit around arbitrary world pivot P = (px, py, pz):
+    //   R = R_y(-yaw) * R_x(-pitch)  (columns are camera basis: right, down, forward)
+    //   baseOffset = -P = (-px, -py, -pz)
+    //   camPos = P + R * (baseOffset / zoomScale) + panWorldOffset
+    // At (yaw=0, pitch=0, zoom=0, pan=0): R = I and camPos = (0, 0, 0) for ANY pivot P (zero jump!).
+    // For any (yaw, pitch, zoom) with pan=0: P_cam = R^T*(P - camPos) = P / zoomScale,
+    // so (x/z, y/z) = (px/pz, py/pz) — the clicked 3D point stays locked on screen!
+    const px = typeof pivot === "number" ? 0.0 : (Number(pivot && pivot.x) || 0.0);
+    const py = typeof pivot === "number" ? 0.0 : (Number(pivot && pivot.y) || 0.0);
+    const pz = typeof pivot === "number" ? Math.max(0.5, pivot) : Math.max(0.5, Number(pivot && pivot.z) || 4.0);
+
     const yawRad = (yawDeg * Math.PI) / 180.0;
     const pitchRad = (pitchDeg * Math.PI) / 180.0;
     const zoomScale = zoomPct >= 0
         ? 1.0 + zoomPct / 50.0
         : 1.0 / (1.0 - zoomPct / 50.0);
-    const baseDist = Math.max(1.0, pivotZ);
-    const dist = baseDist / zoomScale;
+    const distScale = 1.0 / zoomScale;
 
-    const cp = Math.cos(pitchRad);
-    const sp = Math.sin(pitchRad);
-    const cy = Math.cos(yawRad);
-    const sy = Math.sin(yawRad);
+    const cy = Math.cos(yawRad), sy = Math.sin(yawRad);
+    const cp = Math.cos(pitchRad), sp = Math.sin(pitchRad);
 
-    const cx = dist * sy * cp;
-    const cyPos = -dist * sp;
-    const cz = baseDist - dist * cy * cp;
+    // R = R_y(-yaw) * R_x(-pitch)
+    // Column 0 (camera right)
+    const rx = cy;
+    const ry = 0.0;
+    const rz = sy;
+    // Column 1 (camera down; OpenCV +Y is down, so camera up = -down)
+    const dx = sy * sp;
+    const dy = cp;
+    const dz = -cy * sp;
+    // Column 2 (camera forward; +Z into scene)
+    const fx = -sy * cp;
+    const fy = sp;
+    const fz = cy * cp;
 
-    // forward = normalize(pivot - camPos)
-    let fx = -cx, fy = -cyPos, fz = baseDist - cz;
-    const fl = Math.hypot(fx, fy, fz) || 1.0;
-    fx /= fl; fy /= fl; fz /= fl;
+    // baseOffset * distScale = (-px, -py, -pz) * distScale
+    const bx = -px * distScale;
+    const by = -py * distScale;
+    const bz = -pz * distScale;
 
-    // right = normalize(worldDown x forward), worldDown = (0, 1, 0)
-    // (0,1,0) x (fx,fy,fz) = (fz, 0, -fx)
-    let rx = fz, ry = 0.0, rz = -fx;
-    const rl = Math.hypot(rx, ry, rz) || 1.0;
-    rx /= rl; ry /= rl; rz /= rl;
+    // camPos = P + R * (baseOffset * distScale)
+    let cx = px + rx * bx + dx * by + fx * bz;
+    let cyPos = py + ry * bx + dy * by + fy * bz;
+    let cz = pz + rz * bx + dz * by + fz * bz;
 
-    // down = normalize(forward x right)
-    let dx = fy * rz - fz * ry;
-    let dy = fz * rx - fx * rz;
-    let dz = fx * ry - fy * rx;
-    const dl = Math.hypot(dx, dy, dz) || 1.0;
-    dx /= dl; dy /= dl; dz /= dl;
+    // Horizontal & vertical camera shift (pan) in camera right / up (-down) plane
+    const pivotDist = Math.max(0.5, Math.hypot(px, py, pz) * distScale);
+    const panScale = pivotDist * 0.65;
+    const pRight = panScale * ((Number(panX) || 0.0) / 100.0);
+    const pUp = panScale * ((Number(panY) || 0.0) / 100.0);
+    // +panX shifts camera right (+right); +panY shifts camera up (-down)
+    cx += rx * pRight - dx * pUp;
+    cyPos += ry * pRight - dy * pUp;
+    cz += rz * pRight - dz * pUp;
 
     const tx = -(rx * cx + ry * cyPos + rz * cz);
     const ty = -(dx * cx + dy * cyPos + dz * cz);
     const tz = -(fx * cx + fy * cyPos + fz * cz);
 
-    // Column-major 4x4 matrix
+    // Column-major 4x4 world-to-camera matrix
     return new Float32Array([
         rx, dx, fx, 0.0,
         ry, dy, fy, 0.0,
@@ -928,6 +971,9 @@ class GaussianSplatRenderer {
         this.srcH = 1024;
         this.srcFx = 1000;
         this.pivotZ = 6.0;
+        this.customPivot = null; // {x, y, z} or null (= default (0,0,pivotZ))
+        this.pickSamples = null; // Float32Array(n*4): x, y, z, opacity
+        this.pickCount = 0;
         this.worker = null;
         this.workerUrl = null;
         this.supported = true;
@@ -1009,7 +1055,8 @@ class GaussianSplatRenderer {
         this.srcW = Number(meta.splat_width || meta.width || 1024);
         this.srcH = Number(meta.splat_height || meta.height || 1024);
         this.srcFx = Number(meta.splat_focal_px || this.srcW);
-        this.pivotZ = Number(meta.splat_pivot_z || 6.0);
+        this.pivotZ = Math.max(0.5, Number(meta.splat_pivot_z || 4.0));
+        this.customPivot = null;
 
         const texW = 1024;
         const texH = Math.max(1, Math.ceil(count / texW));
@@ -1078,6 +1125,21 @@ class GaussianSplatRenderer {
             col[o4 + 3] = uBuf[uOff + 27];
         }
 
+        // Build lightweight sampled visible splat array (~60k max) for <2 ms click-to-pivot picking
+        const maxPick = 60000;
+        const stride = Math.max(1, Math.floor(count / maxPick));
+        const tmpPick = [];
+        for (let i = 0; i < count && tmpPick.length < maxPick * 4; i += stride) {
+            const o4 = i * 4;
+            const a = col[o4 + 3] / 255.0;
+            const pz = d0[o4 + 2];
+            if (a > 0.15 && pz > 0.1) {
+                tmpPick.push(d0[o4], d0[o4 + 1], pz, a);
+            }
+        }
+        this.pickSamples = new Float32Array(tmpPick);
+        this.pickCount = Math.floor(tmpPick.length / 4);
+
         this.tex0 = this._makeTex(0, texW, texH, gl.FLOAT, d0);
         this.tex1 = this._makeTex(1, texW, texH, gl.FLOAT, d1);
         this.tex2 = this._makeTex(2, texW, texH, gl.FLOAT, d2);
@@ -1131,7 +1193,65 @@ class GaussianSplatRenderer {
         return true;
     }
 
-    render(targetW, targetH, yawDeg, pitchDeg, zoomPct, fillViewport) {
+    getActivePivot() {
+        return this.customPivot || { x: 0.0, y: 0.0, z: this.pivotZ };
+    }
+
+    project3DToScreen(pt, yawDeg, pitchDeg, zoomPct, panX = 0, panY = 0) {
+        if (!this.ready || !pt) return { u: 0.5, v: 0.5, visible: false };
+        const view = buildOpenCVOrbitView(yawDeg, pitchDeg, zoomPct, this.getActivePivot(), panX, panY);
+        const x = Number(pt.x) || 0, y = Number(pt.y) || 0, z = Number(pt.z) || 0;
+        const cx = view[0] * x + view[4] * y + view[8] * z + view[12];
+        const cy = view[1] * x + view[5] * y + view[9] * z + view[13];
+        const cz = view[2] * x + view[6] * y + view[10] * z + view[14];
+        if (cz <= 0.1) return { u: 0.5, v: 0.5, visible: false };
+        const u = 0.5 + (this.srcFx * cx / cz) / Math.max(this.srcW, 1.0);
+        const v = 0.5 + (this.srcFx * cy / cz) / Math.max(this.srcH, 1.0);
+        return { u, v, visible: u >= -0.05 && u <= 1.05 && v >= -0.05 && v <= 1.05 };
+    }
+
+    pick3DPoint(normU, normV, yawDeg, pitchDeg, zoomPct, panX = 0, panY = 0) {
+        if (!this.ready || !this.pickSamples || this.pickCount === 0) return null;
+        const view = buildOpenCVOrbitView(yawDeg, pitchDeg, zoomPct, this.getActivePivot(), panX, panY);
+        const v0 = view[0], v4 = view[4], v8 = view[8], v12 = view[12];
+        const v1 = view[1], v5 = view[5], v9 = view[9], v13 = view[13];
+        const v2 = view[2], v6 = view[6], v10 = view[10], v14 = view[14];
+        const fx = this.srcFx;
+        const invW = 1.0 / Math.max(this.srcW, 1.0);
+        const invH = 1.0 / Math.max(this.srcH, 1.0);
+        const ps = this.pickSamples;
+        const n = this.pickCount;
+
+        const searchRadius = (rad) => {
+            const r2 = rad * rad;
+            const hits = [];
+            for (let i = 0; i < n; i++) {
+                const j = i * 4;
+                const wx = ps[j], wy = ps[j + 1], wz = ps[j + 2];
+                const cz = v2 * wx + v6 * wy + v10 * wz + v14;
+                if (cz <= 0.1) continue;
+                const cx = v0 * wx + v4 * wy + v8 * wz + v12;
+                const cy = v1 * wx + v5 * wy + v9 * wz + v13;
+                const du = (0.5 + (fx * cx / cz) * invW) - normU;
+                const dv = (0.5 + (fx * cy / cz) * invH) - normV;
+                if (du * du + dv * dv <= r2) {
+                    hits.push({ cz, x: wx, y: wy, z: wz });
+                }
+            }
+            return hits;
+        };
+
+        let hits = searchRadius(0.04);
+        if (hits.length < 4) hits = searchRadius(0.08);
+        if (hits.length === 0) return null;
+        hits.sort((a, b) => a.cz - b.cz);
+        // 25th percentile closest depth: robust against stray floaters while landing on clicked surface
+        const pickIdx = Math.min(hits.length - 1, Math.floor(hits.length * 0.25));
+        const h = hits[pickIdx];
+        return { x: h.x, y: h.y, z: h.z };
+    }
+
+    render(targetW, targetH, yawDeg, pitchDeg, zoomPct, fillViewport, panX = 0, panY = 0) {
         if (!this.ready || !this.gl || !this.program) return;
         const gl = this.gl;
         const w = Math.max(1, Math.floor(targetW));
@@ -1147,7 +1267,7 @@ class GaussianSplatRenderer {
         const fx = this.srcFx * scale;
         const fy = this.srcFx * scale;
 
-        const view = buildOpenCVOrbitView(yawDeg, pitchDeg, zoomPct, this.pivotZ);
+        const view = buildOpenCVOrbitView(yawDeg, pitchDeg, zoomPct, this.getActivePivot(), panX, panY);
         const proj = buildOpenCVProj(fx, fy, w, h);
 
         if (this.worker) {
@@ -1193,11 +1313,11 @@ class GaussianSplatRenderer {
         this.extInst.drawArraysInstancedANGLE(gl.TRIANGLE_FAN, 0, 4, this.count);
     }
 
-    captureDataUrl(outW, outH, yawDeg, pitchDeg, zoomPct, mime = "image/png", quality = 0.92) {
+    captureDataUrl(outW, outH, yawDeg, pitchDeg, zoomPct, mime = "image/png", quality = 0.92, panX = 0, panY = 0) {
         if (!this.ready || !this.gl) return "";
         const prevW = this.canvas.width;
         const prevH = this.canvas.height;
-        this.render(outW, outH, yawDeg, pitchDeg, zoomPct, true);
+        this.render(outW, outH, yawDeg, pitchDeg, zoomPct, true, panX, panY);
         let dataUrl = "";
         try {
             // Composite onto opaque pure black background since alpha stores transmittance
@@ -1217,7 +1337,7 @@ class GaussianSplatRenderer {
         } catch (err) {
             console.warn("[CameraAdjust/3DGS] captureDataUrl failed:", err);
         }
-        this.render(prevW, prevH, yawDeg, pitchDeg, zoomPct, false);
+        this.render(prevW, prevH, yawDeg, pitchDeg, zoomPct, false, panX, panY);
         return dataUrl;
     }
 
@@ -1240,6 +1360,9 @@ class GaussianSplatRenderer {
                 }
             }
         }
+        this.pickSamples = null;
+        this.pickCount = 0;
+        this.customPivot = null;
         this.count = 0;
     }
 
@@ -1496,14 +1619,17 @@ function createCameraAdjustWidget(node) {
                 font-size: 11px;
                 pointer-events: none;
             }
+            .ca-viewport.picking { cursor: crosshair; }
             .ca-anchor-dot {
                 position: absolute;
-                width: 10px;
-                height: 10px;
-                margin: -5px 0 0 -5px;
+                z-index: 5;
+                width: 12px;
+                height: 12px;
+                margin: -6px 0 0 -6px;
                 border-radius: 50%;
-                border: 1.5px solid rgba(56, 189, 248, 0.85);
-                background: rgba(56, 189, 248, 0.18);
+                border: 2px solid rgba(56, 189, 248, 0.95);
+                background: rgba(56, 189, 248, 0.25);
+                box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.7);
                 pointer-events: none;
                 display: none;
             }
@@ -1607,7 +1733,7 @@ function createCameraAdjustWidget(node) {
     root.className = "ca-root";
 
     // Prevent LiteGraph from hijacking pointer drags / wheel inside the widget
-    for (const evtName of ["pointerdown", "mousedown", "wheel", "dblclick", "keydown", "keyup"]) {
+    for (const evtName of ["pointerdown", "mousedown", "contextmenu", "wheel", "dblclick", "keydown", "keyup"]) {
         root.addEventListener(evtName, (e) => {
             e.stopPropagation();
         });
@@ -1622,7 +1748,7 @@ function createCameraAdjustWidget(node) {
                 <span class="ca-badge zone" data-role="zone-badge">Center</span>
                 <select class="ca-draft-select" data-role="draft-orientation" title="Draft orientation of the main subject (from the local VLM). Change it if the detected view is wrong." style="display:none"></select>
             </div>
-            <span class="ca-hint">Drag to orbit · Scroll to zoom</span>
+            <span class="ca-hint">Drag: orbit · Right-drag: pan · Shift+click: anchor · Scroll: zoom</span>
         </div>
         <div class="ca-viewport" data-role="viewport">
             <canvas class="ca-gl-canvas" data-role="gl"></canvas>
@@ -1637,6 +1763,7 @@ function createCameraAdjustWidget(node) {
             <button class="ca-chip render" type="button" data-role="render-preview" title="Render one fast placeholder for the current camera and prompt">Render Preview</button>
             <button class="ca-chip" type="button" data-role="auto-toggle" title="Auto: render a live preview after releasing the mouse or slider">Auto</button>
             <button class="ca-chip view" type="button" data-role="view-toggle" style="display:none">3D Draft</button>
+            <button class="ca-chip" type="button" data-role="anchor-btn" title="Click to enter Anchor mode, then click the subject to set the 3D orbit pivot (or Shift+Left-Click anytime)">Anchor</button>
             <button class="ca-chip" type="button" data-role="ref3d-toggle" title="Send the captured 3DGS frame as image2 into Live Preview (auto-disabled past ±85° yaw)" style="display:none">3D Ref: On</button>
             <button class="ca-chip pin" type="button" data-role="pin-base" title="Pin the current live preview as the base: further previews use the draft (image1) + this view (image2)">Pin as Base</button>
         </div>
@@ -1655,6 +1782,16 @@ function createCameraAdjustWidget(node) {
                 <span class="ca-slider-label">Zoom</span>
                 <input class="ca-slider" type="range" min="-50" max="50" step="1" value="0" data-role="zoom">
                 <span class="ca-slider-val" data-role="zoom-val">0%</span>
+            </div>
+            <div class="ca-slider-row">
+                <span class="ca-slider-label">Pan X</span>
+                <input class="ca-slider" type="range" min="-100" max="100" step="1" value="0" data-role="pan-x">
+                <span class="ca-slider-val" data-role="pan-x-val">0%</span>
+            </div>
+            <div class="ca-slider-row">
+                <span class="ca-slider-label">Pan Y</span>
+                <input class="ca-slider" type="range" min="-100" max="100" step="1" value="0" data-role="pan-y">
+                <span class="ca-slider-val" data-role="pan-y-val">0%</span>
             </div>
             <div class="ca-slider-row muted" data-role="depth-row">
                 <span class="ca-slider-label">3D Depth</span>
@@ -1702,6 +1839,11 @@ function createCameraAdjustWidget(node) {
     const viewToggleBtn = q("view-toggle");
     const pinBaseBtn = q("pin-base");
     const ref3dToggleBtn = q("ref3d-toggle");
+    const anchorBtn = q("anchor-btn");
+    const panXInput = q("pan-x");
+    const panYInput = q("pan-y");
+    const panXVal = q("pan-x-val");
+    const panYVal = q("pan-y-val");
     const draftSelect = q("draft-orientation");
 
     const state = {
@@ -1714,6 +1856,10 @@ function createCameraAdjustWidget(node) {
         yaw: 0,
         pitch: 0,
         zoom: 0,
+        panX: 0,
+        panY: 0,
+        pickingAnchor: false,
+        hasCustomAnchor: false,
         depthStrength: 0.35,
         anchorX: 0.5,
         anchorY: 0.5,
@@ -1920,8 +2066,25 @@ function createCameraAdjustWidget(node) {
             state.yaw,
             state.pitch,
             state.zoom,
-            false
+            false,
+            state.panX,
+            state.panY
         );
+        if (state.hasCustomAnchor && splatRenderer.customPivot) {
+            const p = splatRenderer.project3DToScreen(
+                splatRenderer.customPivot,
+                state.yaw, state.pitch, state.zoom, state.panX, state.panY
+            );
+            if (p.visible) {
+                anchorDot.style.left = (fit.left + p.u * fit.width) + "px";
+                anchorDot.style.top = (fit.top + p.v * fit.height) + "px";
+                anchorDot.style.display = "block";
+            } else {
+                anchorDot.style.display = "none";
+            }
+        } else {
+            anchorDot.style.display = "none";
+        }
     }
 
     function want3dRefForYaw(yawDeg) {
@@ -1972,6 +2135,16 @@ function createCameraAdjustWidget(node) {
             if (!state.splatReady) return;
             state.use3dgs = !state.use3dgs;
             refreshAll();
+        });
+    }
+
+    if (anchorBtn) {
+        anchorBtn.addEventListener("click", (e) => {
+            e.preventDefault();
+            state.pickingAnchor = !state.pickingAnchor;
+            viewport.classList.toggle("picking", state.pickingAnchor);
+            anchorBtn.classList.toggle("on", state.pickingAnchor);
+            anchorBtn.textContent = state.pickingAnchor ? "Click Subject..." : (state.hasCustomAnchor ? "Anchor ✓" : "Anchor");
         });
     }
 
@@ -2122,7 +2295,10 @@ function createCameraAdjustWidget(node) {
 
         const proj = mat4Perspective(fovRad, viewAspect, 0.05, 50.0);
         // Right-handed orbit: +yaw orbits camera to right (rotY(-yaw)), +pitch tilts up to high angle (rotX(+pitch))
-        const view = mat4Translate(0.0, 0.0, -dist);
+        const panScaleMesh = dist * 0.55;
+        const meshPanX = -((state.panX || 0) / 100.0) * panScaleMesh;
+        const meshPanY = -((state.panY || 0) / 100.0) * panScaleMesh;
+        const view = mat4Translate(meshPanX, meshPanY, -dist);
         const rot = mat4Multiply(mat4RotateX(pitchRad), mat4RotateY(-yawRad));
         const mvp = mat4Multiply(proj, mat4Multiply(view, rot));
 
@@ -2151,11 +2327,15 @@ function createCameraAdjustWidget(node) {
         yawInput.value = String(Math.round(state.yaw));
         pitchInput.value = String(Math.round(state.pitch));
         zoomInput.value = String(Math.round(state.zoom));
+        if (panXInput) panXInput.value = String(Math.round(state.panX));
+        if (panYInput) panYInput.value = String(Math.round(state.panY));
         depthInput.value = String(state.depthStrength.toFixed(2));
 
         yawVal.textContent = `${Math.round(state.yaw)}°`;
         pitchVal.textContent = `${Math.round(state.pitch)}°`;
         zoomVal.textContent = `${Math.round(state.zoom)}%`;
+        if (panXVal) panXVal.textContent = `${Math.round(state.panX)}%`;
+        if (panYVal) panYVal.textContent = `${Math.round(state.panY)}%`;
         depthVal.textContent = state.depthStrength.toFixed(2);
 
         // Status & mode badges
@@ -2186,7 +2366,18 @@ function createCameraAdjustWidget(node) {
         playBtn.classList.toggle("active-pulse", canSubmit);
 
         emptyMsg.style.display = state.hasImage ? "none" : "flex";
-        anchorDot.style.display = "none";
+        if (!usingSplatNow()) {
+            if (state.hasCustomAnchor) {
+                const viewW = Math.max(120, viewport.clientWidth || 240);
+                const viewH = Math.max(120, viewport.clientHeight || 200);
+                const fit = computeFittedDraftRect(viewW, viewH, state.imgW || 1, state.imgH || 1);
+                anchorDot.style.left = (fit.left + state.anchorX * fit.width) + "px";
+                anchorDot.style.top = (fit.top + state.anchorY * fit.height) + "px";
+                anchorDot.style.display = "block";
+            } else {
+                anchorDot.style.display = "none";
+            }
+        }
 
         const zone = getYawZoneInfo(state.yaw);
         zoneBadge.textContent = zone.label;
@@ -2197,7 +2388,7 @@ function createCameraAdjustWidget(node) {
         if (!state.promptManuallyEdited) {
             const promptText = buildCameraPromptPreview(
                 state.yaw, state.pitch, state.zoom, state.anchorX, state.anchorY, style, scenePrompt,
-                state.sceneCard, state.draftOrientation
+                state.sceneCard, state.draftOrientation, state.panX, state.panY
             );
             promptBox.value = promptText;
         }
@@ -2226,7 +2417,7 @@ function createCameraAdjustWidget(node) {
         const cw = Math.max(64, Math.round(state.imgW * Math.min(1, scale)));
         const ch = Math.max(64, Math.round(state.imgH * Math.min(1, scale)));
         if (usingSplatNow()) {
-            return splatRenderer.captureDataUrl(cw, ch, state.yaw, state.pitch, state.zoom);
+            return splatRenderer.captureDataUrl(cw, ch, state.yaw, state.pitch, state.zoom, "image/png", 0.92, state.panX, state.panY);
         }
         if (!gl || !state.hasImage) return "";
 
@@ -2289,7 +2480,7 @@ function createCameraAdjustWidget(node) {
     let previewMeshSeq = 0;
 
     function currentCamera() {
-        return { yaw: state.yaw, pitch: state.pitch, zoom: state.zoom };
+        return { yaw: state.yaw, pitch: state.pitch, zoom: state.zoom, panX: state.panX, panY: state.panY };
     }
 
     function cancelLiveDebounce() {
@@ -2482,7 +2673,7 @@ function createCameraAdjustWidget(node) {
         cancelLiveDebounce();
         const cam = currentCamera();
         const prompt = promptBox.value || "";
-        const neutral = isNeutralCamera(cam.yaw, cam.pitch, cam.zoom) && !state.promptManuallyEdited;
+        const neutral = isNeutralCamera(cam.yaw, cam.pitch, cam.zoom, cam.panX, cam.panY) && !state.promptManuallyEdited;
         if (neutral) {
             state.liveActiveReq = null;
             state.liveRendering = false;
@@ -2506,10 +2697,10 @@ function createCameraAdjustWidget(node) {
             const refScale = Math.min(1, refMax / Math.max(refW0, refH0, 1));
             const rw = Math.max(64, Math.round(refW0 * refScale));
             const rh = Math.max(64, Math.round(refH0 * refScale));
-            renderRefB64 = splatRenderer.captureDataUrl(rw, rh, cam.yaw, cam.pitch, cam.zoom, "image/jpeg", 0.92);
+            renderRefB64 = splatRenderer.captureDataUrl(rw, rh, cam.yaw, cam.pitch, cam.zoom, "image/jpeg", 0.92, cam.panX, cam.panY);
         }
         const reqId = String(Date.now()) + "-" + String(++state.liveReqSeq);
-        state.liveActiveReq = { id: reqId, yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, prompt: prompt, want3dRef: Boolean(want3dRef && renderRefB64) };
+        state.liveActiveReq = { id: reqId, yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, panX: cam.panX, panY: cam.panY, prompt: prompt, want3dRef: Boolean(want3dRef && renderRefB64) };
         state.liveRendering = true;
         state.liveError = "";
         updateLiveChrome();
@@ -2520,6 +2711,8 @@ function createCameraAdjustWidget(node) {
                 yaw: cam.yaw,
                 pitch: cam.pitch,
                 zoom: cam.zoom,
+                pan_x: cam.panX,
+                pan_y: cam.panY,
                 prompt: prompt,
                 custom_edited: Boolean(state.promptManuallyEdited),
                 draft_orientation: effectiveDraftOrientation(),
@@ -2593,6 +2786,8 @@ function createCameraAdjustWidget(node) {
             yaw: active.yaw,
             pitch: active.pitch,
             zoom: active.zoom,
+            panX: active.panX || 0,
+            panY: active.panY || 0,
             prompt: active.prompt,
             elapsed: Number(data.elapsed) || 0,
             cached: Boolean(data.cached),
@@ -2741,6 +2936,12 @@ function createCameraAdjustWidget(node) {
         state.splatReady = false;
         state.splatCount = 0;
         state.sharpError = typeof data.sharp_error === "string" ? data.sharp_error : "";
+        state.panX = 0;
+        state.panY = 0;
+        state.hasCustomAnchor = false;
+        state.pickingAnchor = false;
+        viewport.classList.remove("picking");
+        if (anchorBtn) { anchorBtn.classList.remove("on"); anchorBtn.textContent = "Anchor"; }
         state.splatFetchSeq++;
         splatRenderer.disposeResources();
 
@@ -2761,6 +2962,7 @@ function createCameraAdjustWidget(node) {
             try {
                 const dImg = await loadImageFromUri(data.depth_image);
                 uploadTexture(depthTex, dImg);
+                state.lastDepthImg = dImg;
                 state.pivotDepth = samplePivotDepth(dImg, state.anchorX, state.anchorY);
                 state.hasDepth = true;
             } catch (err) {
@@ -2801,7 +3003,9 @@ function createCameraAdjustWidget(node) {
         const isShifted =
             Math.abs(state.yaw) >= YAW_EPS ||
             Math.abs(state.pitch) >= PITCH_EPS ||
-            Math.abs(state.zoom) >= ZOOM_EPS;
+            Math.abs(state.zoom) >= ZOOM_EPS ||
+            Math.abs(state.panX) >= PAN_EPS ||
+            Math.abs(state.panY) >= PAN_EPS;
         cancelLiveDebounce();
         let previewB64 = null;
         if (!skipped && isShifted) {
@@ -2825,6 +3029,8 @@ function createCameraAdjustWidget(node) {
                     horizontal: state.yaw,
                     vertical: state.pitch,
                     zoom: state.zoom,
+                    pan_x: state.panX,
+                    pan_y: state.panY,
                     anchor_x: state.anchorX,
                     anchor_y: state.anchorY,
                     skipped: Boolean(skipped),
@@ -2911,6 +3117,18 @@ function createCameraAdjustWidget(node) {
         state.yaw = 0;
         state.pitch = 0;
         state.zoom = 0;
+        state.panX = 0;
+        state.panY = 0;
+        state.anchorX = 0.5;
+        state.anchorY = 0.5;
+        state.hasCustomAnchor = false;
+        state.pickingAnchor = false;
+        if (splatRenderer) splatRenderer.customPivot = null;
+        viewport.classList.remove("picking");
+        if (anchorBtn) {
+            anchorBtn.classList.remove("on");
+            anchorBtn.textContent = "Anchor";
+        }
         state.promptManuallyEdited = false;
         const wasPinned = state.pinned;
         resetLivePreview();
@@ -2970,9 +3188,89 @@ function createCameraAdjustWidget(node) {
     let dragStartYaw = 0;
     let dragStartPitch = 0;
 
+    if (panXInput) {
+        panXInput.addEventListener("pointerdown", () => beginLiveInteraction());
+        panXInput.addEventListener("input", () => {
+            state.panX = Number(panXInput.value) || 0;
+            state.promptManuallyEdited = false;
+            refreshAll();
+        });
+        panXInput.addEventListener("change", () => endLiveInteraction(true));
+    }
+    if (panYInput) {
+        panYInput.addEventListener("pointerdown", () => beginLiveInteraction());
+        panYInput.addEventListener("input", () => {
+            state.panY = Number(panYInput.value) || 0;
+            state.promptManuallyEdited = false;
+            refreshAll();
+        });
+        panYInput.addEventListener("change", () => endLiveInteraction(true));
+    }
+
+    function pickAnchorAtClientPos(clientX, clientY) {
+        const targetEl = usingSplatNow() ? splatCanvas : viewport;
+        const r = targetEl.getBoundingClientRect();
+        if (r.width <= 1 || r.height <= 1) return false;
+        const normU = Math.max(0.0, Math.min(1.0, (clientX - r.left) / r.width));
+        const normV = Math.max(0.0, Math.min(1.0, (clientY - r.top) / r.height));
+        if (usingSplatNow()) {
+            const pt = splatRenderer.pick3DPoint(normU, normV, state.yaw, state.pitch, state.zoom, state.panX, state.panY);
+            if (!pt) return false;
+            splatRenderer.customPivot = pt;
+            // Zero-jump invariant orbit keeps current yaw/pitch/zoom/pan visually identical!
+            state.anchorX = normU;
+            state.anchorY = normV;
+            state.hasCustomAnchor = true;
+        } else {
+            state.anchorX = normU;
+            state.anchorY = normV;
+            state.hasCustomAnchor = true;
+            if (state.hasDepth && state.lastDepthImg) {
+                state.pivotDepth = samplePivotDepth(state.lastDepthImg, normU, normV);
+            }
+        }
+        state.pickingAnchor = false;
+        viewport.classList.remove("picking");
+        if (anchorBtn) {
+            anchorBtn.classList.remove("on");
+            anchorBtn.textContent = "Anchor ✓";
+        }
+        state.promptManuallyEdited = false;
+        refreshAll();
+        return true;
+    }
+
+    viewport.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+    });
+
+    let dragMode = null; // "orbit" | "pan"
+    let dragStartPanX = 0;
+    let dragStartPanY = 0;
+
     viewport.addEventListener("pointerdown", (e) => {
+        if (e.button === 0 && (state.pickingAnchor || e.shiftKey)) {
+            e.preventDefault();
+            e.stopPropagation();
+            pickAnchorAtClientPos(e.clientX, e.clientY);
+            return;
+        }
+        if (e.button === 2 || e.button === 1) {
+            e.preventDefault();
+            dragging = true;
+            dragMode = "pan";
+            beginLiveInteraction();
+            dragStartX = e.clientX;
+            dragStartY = e.clientY;
+            dragStartPanX = state.panX;
+            dragStartPanY = state.panY;
+            viewport.setPointerCapture?.(e.pointerId);
+            return;
+        }
         if (e.button !== 0) return;
         dragging = true;
+        dragMode = "orbit";
         beginLiveInteraction();
         dragStartX = e.clientX;
         dragStartY = e.clientY;
@@ -2985,8 +3283,18 @@ function createCameraAdjustWidget(node) {
         if (!dragging) return;
         const dx = e.clientX - dragStartX;
         const dy = e.clientY - dragStartY;
-        state.yaw = Math.max(-180, Math.min(180, dragStartYaw + dx * 0.45));
-        state.pitch = Math.max(-60, Math.min(60, dragStartPitch + dy * 0.30));
+        if (dragMode === "pan") {
+            const vr = viewport.getBoundingClientRect();
+            const sx = 180.0 / Math.max(120, vr.width);
+            const sy = 180.0 / Math.max(120, vr.height);
+            // Intuitive pan: dragging right moves scene right (shifts camera left => -panX),
+            // dragging down moves scene down (shifts camera up => +panY).
+            state.panX = Math.max(-100, Math.min(100, dragStartPanX - dx * sx));
+            state.panY = Math.max(-100, Math.min(100, dragStartPanY + dy * sy));
+        } else {
+            state.yaw = Math.max(-180, Math.min(180, dragStartYaw + dx * 0.45));
+            state.pitch = Math.max(-60, Math.min(60, dragStartPitch + dy * 0.30));
+        }
         state.promptManuallyEdited = false;
         refreshAll();
     });
@@ -2994,6 +3302,7 @@ function createCameraAdjustWidget(node) {
     const endDrag = (e) => {
         if (!dragging) return;
         dragging = false;
+        dragMode = null;
         viewport.releasePointerCapture?.(e.pointerId);
         if (e.type === "pointercancel") endLiveInteraction(false);
         else endLiveInteraction(true);

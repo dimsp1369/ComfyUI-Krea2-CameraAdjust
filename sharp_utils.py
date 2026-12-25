@@ -209,13 +209,17 @@ def _compute_pivot_z(
     width: int,
     height: int,
 ) -> Tuple[float, float, float, float]:
-    """Compute a foreground-aware orbit pivot depth (harmonic mean of central splats)."""
+    """Compute a foreground-focused orbit pivot depth (25th percentile of central splats).
+
+    Uses normalized central coordinates |u| <= 0.35, |v| <= 0.35 (relative to center),
+    opacity > 0.25, z > 0.2, with graceful fallback if few central splats match.
+    """
     z = pos[:, 2]
     z_safe = np.maximum(z, 1e-4)
-    u = f_px * pos[:, 0] / z_safe + width * 0.5
-    v = f_px * pos[:, 1] / z_safe + height * 0.5
+    u_norm = (f_px * pos[:, 0] / z_safe) / max(float(width), 1.0)
+    v_norm = (f_px * pos[:, 1] / z_safe) / max(float(height), 1.0)
 
-    valid_all = (z > 0.1) & (opa > 0.1) & np.isfinite(z)
+    valid_all = (z > 0.2) & (opa > 0.1) & np.isfinite(z)
     if not np.any(valid_all):
         return 4.0, 2.0, 4.0, 10.0
 
@@ -224,15 +228,20 @@ def _compute_pivot_z(
 
     cx_mask = (
         valid_all
-        & (opa > 0.2)
-        & (np.abs(u - width * 0.5) < width * 0.25)
-        & (np.abs(v - height * 0.5) < height * 0.25)
+        & (opa > 0.25)
+        & (np.abs(u_norm) <= 0.35)
+        & (np.abs(v_norm) <= 0.35)
     )
-    zc = z[cx_mask] if int(cx_mask.sum()) >= 64 else z_all
-    # Harmonic mean (linear in disparity 1/z) naturally anchors on foreground subjects
-    # even when distant sky occupies >50% of the central crop.
-    harmonic_z = float(1.0 / np.mean(1.0 / np.maximum(zc, 0.2)))
-    pivot_z = float(np.clip(harmonic_z, 1.2, 40.0))
+    if int(cx_mask.sum()) >= 64:
+        zc = z[cx_mask]
+    else:
+        cx_fallback = valid_all & (np.abs(u_norm) <= 0.45) & (np.abs(v_norm) <= 0.45)
+        zc = z[cx_fallback] if int(cx_fallback.sum()) >= 32 else z_all
+
+    # 25th percentile lands squarely on foreground subjects (e.g. person/car) instead of
+    # drifting back toward sky/background walls like the median or harmonic mean.
+    p25_z = float(np.percentile(zc, 25))
+    pivot_z = float(np.clip(p25_z, 1.0, 40.0))
     return pivot_z, z_p10, z_p50, z_p90
 
 

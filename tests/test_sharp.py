@@ -377,10 +377,50 @@ def test_render_ref_dual_conditioning_and_guards(pkg, ps, events):
     print("PASS: test_render_ref_dual_conditioning_and_guards")
 
 
+
+
+def test_foreground_p25_pivot_and_pan_prompt(pkg, ps, events):
+    nodes_mod = sys.modules[f"{pkg.__name__}.nodes"]
+    sharp_mod = sys.modules[f"{pkg.__name__}.sharp_utils"]
+
+    # 1. Foreground 25th percentile pivot_z: 30% foreground at 3.0m, 70% background at 55.0m
+    n_fg, n_bg = 300, 700
+    rng = np.random.default_rng(7)
+    pos_fg = np.column_stack([rng.uniform(-0.4, 0.4, n_fg), rng.uniform(-0.4, 0.4, n_fg), np.full(n_fg, 3.0)])
+    pos_bg = np.column_stack([rng.uniform(-8, 8, n_bg), rng.uniform(-8, 8, n_bg), np.full(n_bg, 55.0)])
+    pos = np.vstack([pos_fg, pos_bg]).astype(np.float32)
+    opa = np.full(n_fg + n_bg, 0.85, dtype=np.float32)
+    pivot_z, z10, z50, z90 = sharp_mod._compute_pivot_z(pos, opa, 1000.0, 1024, 1024)
+    assert 2.8 <= pivot_z <= 3.5, f"Expected p25 pivot_z near 3.0m foreground, got {pivot_z:.2f}m (p50={z50:.1f}m)"
+
+    # 2. Pan prompt phrases & thresholds
+    p_neu = nodes_mod.build_camera_prompt(0.0, 0.0, 0.0, pan_x=5.0, pan_y=-5.0)
+    assert p_neu == "", f"Small pan below threshold should stay neutral, got {p_neu!r}"
+    p_r = nodes_mod.build_camera_prompt(0.0, 0.0, 0.0, pan_x=25.0, pan_y=0.0)
+    assert "shift camera right" in p_r.lower() and "left side" in p_r.lower(), p_r
+    p_l = nodes_mod.build_camera_prompt(0.0, 0.0, 0.0, pan_x=-25.0, pan_y=0.0)
+    assert "shift camera left" in p_l.lower() and "right side" in p_l.lower(), p_l
+    p_u = nodes_mod.build_camera_prompt(0.0, 0.0, 0.0, pan_x=0.0, pan_y=30.0)
+    assert "shift camera upward" in p_u.lower() and "lower in the frame" in p_u.lower(), p_u
+    p_d = nodes_mod.build_camera_prompt(0.0, 0.0, 0.0, pan_x=0.0, pan_y=-30.0)
+    assert "shift camera downward" in p_d.lower() and "higher in the frame" in p_d.lower(), p_d
+
+    # 3. _is_neutral_preview_request & _preview_cache_key pan sensitivity
+    assert nodes_mod._is_neutral_preview_request({"yaw": 0.0, "pitch": 0.0, "zoom": 0.0, "pan_x": 0.0, "pan_y": 0.0}) is True
+    assert nodes_mod._is_neutral_preview_request({"yaw": 0.0, "pitch": 0.0, "zoom": 0.0, "pan_x": 10.0, "pan_y": 0.0}) is False
+    st = {"pinned_image": None, "pin_generation": 0}
+    k0 = nodes_mod._preview_cache_key(20.0, 0.0, 0.0, "p", st)
+    k1 = nodes_mod._preview_cache_key(20.0, 0.0, 0.0, "p", st, pan_x=15.0, pan_y=0.0)
+    k2 = nodes_mod._preview_cache_key(20.0, 0.0, 0.0, "p", st, pan_x=0.0, pan_y=-15.0)
+    assert k0 != k1 and k0 != k2 and k1 != k2, "Pan shifts must produce distinct cache keys"
+    print(f"PASS: test_foreground_p25_pivot_and_pan_prompt (pivot_z={pivot_z:.2f}m vs p50={z50:.1f}m)")
+
+
 if __name__ == "__main__":
     pkg, ps, events = _load_pack()
     sharp_utils = sys.modules[f"{pkg.__name__}.sharp_utils"]
     test_splat_packing_and_angular_pruning(sharp_utils)
     test_routes_and_fallback(pkg, ps, events)
     test_render_ref_dual_conditioning_and_guards(pkg, ps, events)
+    test_foreground_p25_pivot_and_pan_prompt(pkg, ps, events)
     print("ALL SHARP UNIT TESTS PASSED!")

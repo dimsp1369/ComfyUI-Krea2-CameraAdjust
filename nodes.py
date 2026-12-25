@@ -78,6 +78,8 @@ _routes_registered = False
 YAW_CHANGE_THRESHOLD_DEG = 10.0
 PITCH_CHANGE_THRESHOLD_DEG = 8.0
 ZOOM_CHANGE_THRESHOLD_PCT = 8.0
+PAN_CHANGE_THRESHOLD_PCT = 2.0
+PAN_PROMPT_THRESHOLD_PCT = 12.0
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -128,6 +130,8 @@ def _register_routes() -> bool:
             horizontal = _clamp(data.get("horizontal", 0.0), -180.0, 180.0)
             vertical = _clamp(data.get("vertical", 0.0), -60.0, 60.0)
             zoom = _clamp(data.get("zoom", 0.0), -50.0, 50.0)
+            pan_x = _clamp(data.get("pan_x", 0.0), -100.0, 100.0)
+            pan_y = _clamp(data.get("pan_y", 0.0), -100.0, 100.0)
             anchor_x = _clamp(data.get("anchor_x", 0.5), 0.0, 1.0)
             anchor_y = _clamp(data.get("anchor_y", 0.5), 0.0, 1.0)
             preview_b64 = data.get("preview_b64")
@@ -153,6 +157,8 @@ def _register_routes() -> bool:
                     "horizontal": horizontal,
                     "vertical": vertical,
                     "zoom": zoom,
+                    "pan_x": pan_x,
+                    "pan_y": pan_y,
                     "anchor_x": anchor_x,
                     "anchor_y": anchor_y,
                     "preview_b64": preview_b64,
@@ -168,8 +174,8 @@ def _register_routes() -> bool:
                     wake.set()
 
             logger.info(
-                "[CameraAdjust] Resumed node %s (skipped=%s, yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, custom_edit=%s)",
-                node_id, skipped, horizontal, vertical, zoom, custom_prompt_edited,
+                "[CameraAdjust] Resumed node %s (skipped=%s, yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, pan=(%.0f%%,%.0f%%), custom_edit=%s)",
+                node_id, skipped, horizontal, vertical, zoom, pan_x, pan_y, custom_prompt_edited,
             )
             return web.json_response({"status": "ok"})
         except Exception as exc:
@@ -211,6 +217,8 @@ def _register_routes() -> bool:
                 "yaw": _clamp(_to_float(data.get("yaw", data.get("horizontal", 0.0))), -180.0, 180.0),
                 "pitch": _clamp(_to_float(data.get("pitch", data.get("vertical", 0.0))), -60.0, 60.0),
                 "zoom": _clamp(_to_float(data.get("zoom", 0.0)), -50.0, 50.0),
+                "pan_x": _clamp(_to_float(data.get("pan_x", 0.0)), -100.0, 100.0),
+                "pan_y": _clamp(_to_float(data.get("pan_y", 0.0)), -100.0, 100.0),
                 "prompt": data.get("prompt") if isinstance(data.get("prompt"), str) else "",
                 "custom_edited": bool(data.get("custom_edited", False)),
                 "draft_orientation": data.get("draft_orientation") if isinstance(data.get("draft_orientation"), str) else None,
@@ -234,7 +242,7 @@ def _register_routes() -> bool:
 
                 prompt = _effective_preview_prompt(state, req)
                 ref_tag = _render_ref_tag(state, req)
-                key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state, ref_tag=ref_tag)
+                key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state, ref_tag=ref_tag, pan_x=req["pan_x"], pan_y=req["pan_y"])
 
                 cached = state["preview_cache"].get(key)
                 if cached is not None:
@@ -584,6 +592,8 @@ def build_camera_prompt(
     scene_prompt: str = "",
     scene_card: Optional[Dict[str, Any]] = None,
     draft_orientation: Optional[str] = None,
+    pan_x: float = 0.0,
+    pan_y: float = 0.0,
 ) -> str:
     """Build a universal, relative camera-movement prompt (action first, zero raw degrees).
 
@@ -686,6 +696,20 @@ def build_camera_prompt(
             else:
                 clauses.append("pull the camera back for a wider medium-wide shot")
 
+    # Horizontal & vertical camera shift (pan)
+    px = _clamp(pan_x, -100.0, 100.0)
+    py = _clamp(pan_y, -100.0, 100.0)
+    if abs(px) >= PAN_PROMPT_THRESHOLD_PCT:
+        if px > 0:
+            clauses.append("shift camera right, placing the subject toward the left side of the frame")
+        else:
+            clauses.append("shift camera left, placing the subject toward the right side of the frame")
+    if abs(py) >= PAN_PROMPT_THRESHOLD_PCT:
+        if py > 0:
+            clauses.append("shift camera upward, framing the subject lower in the frame")
+        else:
+            clauses.append("shift camera downward, framing the subject higher in the frame")
+
     # Neutral camera -> return original scene prompt as-is (or "")
     if not clauses:
         # Neutral camera: keep the original scene prompt untouched.
@@ -759,18 +783,25 @@ def _preview_cache_key(
     prompt: str,
     state: Optional[Dict[str, Any]] = None,
     ref_tag: str = "",
+    pan_x: float = 0.0,
+    pan_y: float = 0.0,
 ) -> Tuple:
     """Quantize camera to 3-degree / 3-percent bins so tiny jitters reuse a cached preview.
 
-    The pin generation and 3DGS ref tag are part of the key so toggling Pin as Base or 3D Ref
-    never returns a stale preview from the wrong conditioning mode.
+    The pin generation, pan shift, and 3DGS ref tag are part of the key so toggling Pin as Base,
+    3D Ref, or panning never returns a stale preview from the wrong framing/conditioning mode.
     """
     q = lambda x: float(round(float(x) / PREVIEW_CACHE_STEP) * PREVIEW_CACHE_STEP)
     pin_gen = int((state or {}).get("pin_generation", 0) or 0)
     pinned = (state or {}).get("pinned_image") is not None
+    qpx = q(pan_x)
+    qpy = q(pan_y)
+    base = (q(yaw), q(pitch), q(zoom), (prompt or "").strip(), pin_gen if pinned else 0, pinned)
+    if qpx != 0.0 or qpy != 0.0:
+        return base + (ref_tag, qpx, qpy)
     if ref_tag:
-        return (q(yaw), q(pitch), q(zoom), (prompt or "").strip(), pin_gen if pinned else 0, pinned, ref_tag)
-    return (q(yaw), q(pitch), q(zoom), (prompt or "").strip(), pin_gen if pinned else 0, pinned)
+        return base + (ref_tag,)
+    return base
 
 
 def _public_preview(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -796,6 +827,8 @@ def _effective_preview_prompt(state: Dict[str, Any], req: Dict[str, Any]) -> str
         scene_prompt=state.get("scene_prompt", ""),
         scene_card=state.get("scene_card"),
         draft_orientation=orientation,
+        pan_x=float(req.get("pan_x", 0.0)),
+        pan_y=float(req.get("pan_y", 0.0)),
     ).strip()
 
 
@@ -807,6 +840,8 @@ def _is_neutral_preview_request(req: Dict[str, Any]) -> bool:
         abs(req["yaw"]) < PREVIEW_NEUTRAL_EPS
         and abs(req["pitch"]) < PREVIEW_NEUTRAL_EPS
         and abs(req["zoom"]) < PREVIEW_NEUTRAL_EPS
+        and abs(float(req.get("pan_x", 0.0))) < PAN_CHANGE_THRESHOLD_PCT
+        and abs(float(req.get("pan_y", 0.0))) < PAN_CHANGE_THRESHOLD_PCT
     )
 
 
@@ -839,7 +874,7 @@ def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None
     request_id = req.get("request_id", "")
     prompt = _effective_preview_prompt(state, req)
     ref_tag = _render_ref_tag(state, req)
-    key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state, ref_tag=ref_tag)
+    key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state, ref_tag=ref_tag, pan_x=float(req.get("pan_x", 0.0)), pan_y=float(req.get("pan_y", 0.0)))
 
     with _state_lock:
         cached = state["preview_cache"].get(key)
@@ -942,6 +977,8 @@ def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None
             "yaw": req["yaw"],
             "pitch": req["pitch"],
             "zoom": req["zoom"],
+            "pan_x": float(req.get("pan_x", 0.0)),
+            "pan_y": float(req.get("pan_y", 0.0)),
             "elapsed": round(float(out["elapsed"]), 2),
             "cached": False,
             "width": int(out["width"]),
@@ -1352,6 +1389,8 @@ class InteractiveCameraAdjust:
         horizontal = _clamp(result.get("horizontal", 0.0), -180.0, 180.0)
         vertical = _clamp(result.get("vertical", 0.0), -60.0, 60.0)
         zoom = _clamp(result.get("zoom", 0.0), -50.0, 50.0)
+        pan_x = _clamp(result.get("pan_x", 0.0), -100.0, 100.0)
+        pan_y = _clamp(result.get("pan_y", 0.0), -100.0, 100.0)
         anchor_x = _clamp(result.get("anchor_x", 0.5), 0.0, 1.0)
         anchor_y = _clamp(result.get("anchor_y", 0.5), 0.0, 1.0)
         preview_b64 = result.get("preview_b64")
@@ -1373,6 +1412,8 @@ class InteractiveCameraAdjust:
             abs(horizontal) >= YAW_CHANGE_THRESHOLD_DEG
             or abs(vertical) >= PITCH_CHANGE_THRESHOLD_DEG
             or abs(zoom) >= ZOOM_CHANGE_THRESHOLD_PCT
+            or abs(pan_x) >= PAN_CHANGE_THRESHOLD_PCT
+            or abs(pan_y) >= PAN_CHANGE_THRESHOLD_PCT
         )
 
         if has_manual_override:
@@ -1394,6 +1435,8 @@ class InteractiveCameraAdjust:
                 scene_prompt=scene_prompt,
                 scene_card=state.get("scene_card"),
                 draft_orientation=draft_orientation,
+                pan_x=pan_x,
+                pan_y=pan_y,
             )
 
         preview_out = _b64_to_tensor(preview_b64, target_h, target_w) if preview_b64 else None
