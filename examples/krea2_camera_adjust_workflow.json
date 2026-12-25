@@ -2,7 +2,7 @@
   "id": "8e44c2e1-7a91-4d2c-9a5f-22a1d88b0311",
   "revision": 0,
   "last_node_id": 21,
-  "last_link_id": 30,
+  "last_link_id": 34,
   "nodes": [
     {
       "id": 1,
@@ -222,7 +222,8 @@
             11,
             16,
             24,
-            30
+            30,
+            33
           ]
         }
       ],
@@ -541,14 +542,16 @@
           "name": "image",
           "type": "IMAGE",
           "links": [
-            17
+            17,
+            32
           ]
         },
         {
           "name": "preview_image",
           "type": "IMAGE",
           "links": [
-            14
+            14,
+            31
           ]
         },
         {
@@ -567,6 +570,13 @@
           "name": "switch_index",
           "type": "INT",
           "links": []
+        },
+        {
+          "name": "denoise",
+          "type": "FLOAT",
+          "links": [
+            34
+          ]
         }
       ],
       "title": "Interactive Camera Adjust",
@@ -580,7 +590,8 @@
         "Auto on Release",
         3,
         384,
-        "Auto (Fastest Local QwenVL)"
+        "Auto (Fastest Local QwenVL)",
+        "3DGS (SHARP)"
       ]
     },
     {
@@ -605,7 +616,7 @@
         }
       ],
       "outputs": [],
-      "title": "3D Shifted Draft Preview",
+      "title": "Original Draft / Reference (image2)",
       "properties": {
         "cnr_id": "comfy-core",
         "Node name for S&R": "PreviewImage"
@@ -644,7 +655,7 @@
         {
           "name": "image2",
           "type": "IMAGE",
-          "link": null
+          "link": 31
         },
         {
           "name": "image3",
@@ -680,19 +691,30 @@
     },
     {
       "id": 16,
-      "type": "EmptySD3LatentImage",
+      "type": "VAEEncode",
       "pos": [
         1920,
         275
       ],
       "size": [
         400,
-        106
+        66
       ],
       "flags": {},
       "order": 15,
       "mode": 0,
-      "inputs": [],
+      "inputs": [
+        {
+          "name": "pixels",
+          "type": "IMAGE",
+          "link": 32
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 33
+        }
+      ],
       "outputs": [
         {
           "name": "LATENT",
@@ -702,16 +724,11 @@
           ]
         }
       ],
-      "title": "Pass 2 Latent (1024x1024)",
+      "title": "Pass 2: Encode 3DGS Init Latent",
       "properties": {
         "cnr_id": "comfy-core",
-        "Node name for S&R": "EmptySD3LatentImage"
-      },
-      "widgets_values": [
-        1024,
-        1024,
-        1
-      ]
+        "Node name for S&R": "VAEEncode"
+      }
     },
     {
       "id": 17,
@@ -747,6 +764,14 @@
           "name": "latent_image",
           "type": "LATENT",
           "link": 22
+        },
+        {
+          "name": "denoise",
+          "type": "FLOAT",
+          "widget": {
+            "name": "denoise"
+          },
+          "link": 34
         }
       ],
       "outputs": [
@@ -770,7 +795,7 @@
         1,
         "euler",
         "simple",
-        1
+        0.82
       ]
     },
     {
@@ -866,7 +891,7 @@
         "text": ""
       },
       "widgets_values": [
-        "HOW TO USE (Krea 2 + Interactive Camera Adjust):\n1. Edit the shared scene prompt in 'Shared Scene Prompt (Pass 1 + Pass 2)' — it feeds both Pass 1 and Pass 2 automatically.\n2. Click Queue Prompt. Pass 1 generates a fast draft and pauses inside Interactive Camera Adjust.\n3. Drag the preview or Yaw (-180°..+180°) / Pitch / Zoom sliders to pick Front, Front 3/4, Side, Rear 3/4, or Rear angles. You can also edit the merged camera prompt directly in the box before clicking Play.\n4. Press Play -> Pass 2 re-renders the exact scene from the new camera angle (Style Ref LoRA is bypassed by default to preserve details tightly).\n\nКАК ПОЛЬЗОВАТЬСЯ:\n1. Отредактируйте основной промпт в 'Shared Scene Prompt (Pass 1 + Pass 2)' — он автоматически идёт и в 1-й, и во 2-й проход.\n2. Нажмите Queue Prompt. 1-й проход создаст драфт и встанет на паузу в Interactive Camera Adjust.\n3. Покрутите камеру мышкой или слайдерами Yaw (-180°..+180°) / Pitch / Zoom. Итоговый промпт можно поправить вручную прямо перед нажатием Play.\n4. Нажмите Play -> 2-й проход перерендерит ту же сцену с нового ракурса (Style Ref LoRA по умолчанию в байпасе для точного сохранения деталей)."
+        "HOW TO USE — Krea 2 + Interactive Camera Adjust (3DGS SHARP)\n1. Queue Prompt: Pass 1 generates the draft, then pauses at Interactive Camera Adjust.\n2. Orbit / Zoom / Right-drag Pan / Shift+Click Anchor in the 3DGS viewport.\n3. Tune '3D Denoise' (default 0.82; lower 0.74-0.78 = tighter 3D geometry lock, higher 0.84-0.88 = freer details).\n4. Click Play -> Pass 2 automatically receives:\n   - image1 = hole-filled 3DGS render (Node 13.image)\n   - image2 = original crisp draft (Node 13.preview_image)\n   - latent_image = VAEEncode(3DGS render) + denoise from Node 13.denoise\n   (Outside +/-85 deg yaw or with 3D Ref Off, denoise auto-switches to 1.0.)"
       ]
     },
     {
@@ -1144,6 +1169,38 @@
       13,
       5,
       "VAE"
+    ],
+    [
+      31,
+      13,
+      1,
+      15,
+      3,
+      "IMAGE"
+    ],
+    [
+      32,
+      13,
+      0,
+      16,
+      0,
+      "IMAGE"
+    ],
+    [
+      33,
+      6,
+      0,
+      16,
+      1,
+      "VAE"
+    ],
+    [
+      34,
+      13,
+      5,
+      17,
+      4,
+      "FLOAT"
     ]
   ],
   "groups": [
