@@ -606,6 +606,657 @@ function getScenePromptFromNode(node, payloadScenePrompt) {
     return w && typeof w.value === "string" ? w.value : "";
 }
 
+
+// ---------------------------------------------------------------------------
+// Embedded Zero-Dependency WebGL 1.0 3D Gaussian Splatting Renderer
+// Compatible with Windows ANGLE WebGL 1.0 (no #version 300 es, no usampler2D).
+// Uses ANGLE_instanced_arrays + OES_texture_float + inline Blob Web Worker
+// 16-bit counting sort (front-to-back) matching OpenCV (+x right, +y down, +z forward).
+// ---------------------------------------------------------------------------
+const SPLAT_VERTEX_SHADER = `#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+attribute vec2 a_quadPos;
+attribute float a_index;
+
+uniform sampler2D u_tex0;
+uniform sampler2D u_tex1;
+uniform sampler2D u_tex2;
+uniform sampler2D u_texCol;
+uniform float u_texW;
+uniform float u_texH;
+
+uniform mat4 u_view;
+uniform mat4 u_proj;
+uniform vec2 u_viewport;
+uniform vec2 u_focal;
+
+varying vec4 v_color;
+varying vec2 v_pos;
+
+void main() {
+    float idx = floor(a_index + 0.5);
+    float ty = floor(idx / u_texW);
+    float tx = idx - ty * u_texW;
+    vec2 uv = vec2((tx + 0.5) / u_texW, (ty + 0.5) / u_texH);
+
+    vec4 d0 = texture2D(u_tex0, uv);
+    vec4 d1 = texture2D(u_tex1, uv);
+    vec4 d2 = texture2D(u_tex2, uv);
+    vec4 col = texture2D(u_texCol, uv);
+
+    vec4 cam = u_view * vec4(d0.xyz, 1.0);
+    vec4 pos2d = u_proj * cam;
+
+    // Cull behind camera or far outside clip frustum
+    if (cam.z <= 0.1 || col.a < 0.008) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        v_color = vec4(0.0);
+        v_pos = vec2(0.0);
+        return;
+    }
+    vec2 vCenter = pos2d.xy / pos2d.w;
+    if (abs(vCenter.x) > 1.35 || abs(vCenter.y) > 1.35) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        v_color = vec4(0.0);
+        v_pos = vec2(0.0);
+        return;
+    }
+
+    // 3D covariance matrix (symmetric: cov00, cov01, cov02, cov11, cov12, cov22)
+    mat3 Vrk = mat3(
+        d0.w, d1.x, d1.y,
+        d1.x, d1.z, d1.w,
+        d1.y, d1.w, d2.x
+    );
+
+    // Clamp extreme camera-space coordinates for stable Jacobian
+    float z = cam.z;
+    float z2 = z * z;
+    float limX = 1.3 * (0.5 * u_viewport.x / max(u_focal.x, 1.0));
+    float limY = 1.3 * (0.5 * u_viewport.y / max(u_focal.y, 1.0));
+    float tx_c = clamp(cam.x / z, -limX, limX) * z;
+    float ty_c = clamp(cam.y / z, -limY, limY) * z;
+
+    // Column-major Jacobian transpose matches antimatter15/splat OpenCV convention
+    mat3 J = mat3(
+        u_focal.x / z, 0.0, -(u_focal.x * tx_c) / z2,
+        0.0, -u_focal.y / z, (u_focal.y * ty_c) / z2,
+        0.0, 0.0, 0.0
+    );
+
+    // Extract 3x3 view rotation (transpose manually for WebGL 1.0 GLSL)
+    mat3 R = mat3(u_view[0].xyz, u_view[1].xyz, u_view[2].xyz);
+    mat3 RT = mat3(
+        R[0][0], R[1][0], R[2][0],
+        R[0][1], R[1][1], R[2][1],
+        R[0][2], R[1][2], R[2][2]
+    );
+    mat3 T = RT * J;
+    mat3 TT = mat3(
+        T[0][0], T[1][0], T[2][0],
+        T[0][1], T[1][1], T[2][1],
+        T[0][2], T[1][2], T[2][2]
+    );
+    mat3 cov2d = TT * Vrk * T;
+
+    // Standard EWA low-pass antialiasing filter (prevents sub-pixel shimmering/holes)
+    float a = cov2d[0][0] + 0.3;
+    float b = cov2d[0][1];
+    float c = cov2d[1][1] + 0.3;
+
+    float mid = 0.5 * (a + c);
+    float disc = max(0.0, 0.25 * (a - c) * (a - c) + b * b);
+    float radius = sqrt(disc);
+    float lambda1 = max(mid + radius, 0.1);
+    float lambda2 = max(mid - radius, 0.1);
+
+    vec2 diagVec = (abs(b) < 1e-6 && abs(lambda1 - a) < 1e-6)
+        ? vec2(1.0, 0.0)
+        : normalize(vec2(b, lambda1 - a));
+    float maxPx = 512.0;
+    vec2 majorAxis = min(sqrt(2.0 * lambda1), maxPx) * diagVec;
+    vec2 minorAxis = min(sqrt(2.0 * lambda2), maxPx) * vec2(diagVec.y, -diagVec.x);
+
+    v_color = col;
+    v_pos = a_quadPos;
+    vec2 offsetNdc = (a_quadPos.x * majorAxis + a_quadPos.y * minorAxis) * (2.0 / u_viewport);
+    gl_Position = vec4(vCenter + offsetNdc, 0.0, 1.0);
+}
+`;
+
+const SPLAT_FRAGMENT_SHADER = `#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+varying vec4 v_color;
+varying vec2 v_pos;
+
+void main() {
+    float A = -dot(v_pos, v_pos);
+    if (A < -4.0) discard;
+    float B = exp(A) * v_color.a;
+    if (B < 0.004) discard;
+    gl_FragColor = vec4(B * v_color.rgb, B);
+}
+`;
+
+function createSplatSortWorkerSource() {
+    return `
+let positions = null;
+let count = 0;
+let lastDir = [0, 0, 0];
+let lastT = 1e9;
+let sorting = false;
+let pendingViewZ = null;
+let depthBuf = null;
+let countsBuf = null;
+let startsBuf = null;
+
+function runSort(vz) {
+    if (!positions || count === 0) return;
+    const len = Math.hypot(vz[0], vz[1], vz[2]) || 1.0;
+    const dx = vz[0] / len, dy = vz[1] / len, dz = vz[2] / len;
+    const dot = lastDir[0] * dx + lastDir[1] * dy + lastDir[2] * dz;
+    if (dot > 0.9999 && Math.abs(lastT - vz[3]) < 0.01) return;
+    lastDir = [dx, dy, dz];
+    lastT = vz[3];
+
+    if (!depthBuf || depthBuf.length < count) {
+        depthBuf = new Int32Array(count);
+        countsBuf = new Uint32Array(65536);
+        startsBuf = new Uint32Array(65536);
+    }
+
+    let minD = Infinity;
+    let maxD = -Infinity;
+    const m0 = vz[0], m1 = vz[1], m2 = vz[2], m3 = vz[3];
+    for (let i = 0; i < count; i++) {
+        const j = i * 3;
+        const d = m0 * positions[j] + m1 * positions[j + 1] + m2 * positions[j + 2] + m3;
+        const q = (d * 4096) | 0;
+        depthBuf[i] = q;
+        if (q < minD) minD = q;
+        if (q > maxD) maxD = q;
+    }
+
+    const span = maxD - minD;
+    if (span <= 0) return;
+    const invSpan = 65535.0 / span;
+
+    countsBuf.fill(0);
+    for (let i = 0; i < count; i++) {
+        let bin = ((depthBuf[i] - minD) * invSpan) | 0;
+        if (bin < 0) bin = 0;
+        else if (bin > 65535) bin = 65535;
+        depthBuf[i] = bin;
+        countsBuf[bin]++;
+    }
+
+    startsBuf[0] = 0;
+    for (let b = 1; b < 65536; b++) {
+        startsBuf[b] = startsBuf[b - 1] + countsBuf[b - 1];
+    }
+
+    // Front-to-back order (smallest z first) for ONE_MINUS_DST_ALPHA blending
+    const order = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+        const bin = depthBuf[i];
+        order[startsBuf[bin]++] = i;
+    }
+    self.postMessage({ order }, [order.buffer]);
+}
+
+function flushSort() {
+    if (sorting || !pendingViewZ) return;
+    sorting = true;
+    const vz = pendingViewZ;
+    pendingViewZ = null;
+    try {
+        runSort(vz);
+    } finally {
+        setTimeout(() => {
+            sorting = false;
+            if (pendingViewZ) flushSort();
+        }, 0);
+    }
+}
+
+self.onmessage = (e) => {
+    const d = e.data;
+    if (d.type === "init") {
+        positions = new Float32Array(d.positions);
+        count = d.count | 0;
+        lastDir = [0, 0, 0];
+        lastT = 1e9;
+    } else if (d.type === "sort") {
+        pendingViewZ = d.viewZ;
+        flushSort();
+    }
+};
+`;
+}
+
+function buildOpenCVOrbitView(yawDeg, pitchDeg, zoomPct, pivotZ) {
+    // Matches 2.5D Depth sign convention:
+    // +yaw orbits camera right (+X), +pitch elevates camera up (-Y in OpenCV),
+    // zoom=+50 moves closer to pivot (0, 0, pivotZ).
+    // At (0, 0, 0), camPos=(0,0,0), right=(1,0,0), down=(0,1,0), forward=(0,0,1) -> Identity!
+    const yawRad = (yawDeg * Math.PI) / 180.0;
+    const pitchRad = (pitchDeg * Math.PI) / 180.0;
+    const zoomScale = zoomPct >= 0
+        ? 1.0 + zoomPct / 50.0
+        : 1.0 / (1.0 - zoomPct / 50.0);
+    const baseDist = Math.max(1.0, pivotZ);
+    const dist = baseDist / zoomScale;
+
+    const cp = Math.cos(pitchRad);
+    const sp = Math.sin(pitchRad);
+    const cy = Math.cos(yawRad);
+    const sy = Math.sin(yawRad);
+
+    const cx = dist * sy * cp;
+    const cyPos = -dist * sp;
+    const cz = baseDist - dist * cy * cp;
+
+    // forward = normalize(pivot - camPos)
+    let fx = -cx, fy = -cyPos, fz = baseDist - cz;
+    const fl = Math.hypot(fx, fy, fz) || 1.0;
+    fx /= fl; fy /= fl; fz /= fl;
+
+    // right = normalize(worldDown x forward), worldDown = (0, 1, 0)
+    // (0,1,0) x (fx,fy,fz) = (fz, 0, -fx)
+    let rx = fz, ry = 0.0, rz = -fx;
+    const rl = Math.hypot(rx, ry, rz) || 1.0;
+    rx /= rl; ry /= rl; rz /= rl;
+
+    // down = normalize(forward x right)
+    let dx = fy * rz - fz * ry;
+    let dy = fz * rx - fx * rz;
+    let dz = fx * ry - fy * rx;
+    const dl = Math.hypot(dx, dy, dz) || 1.0;
+    dx /= dl; dy /= dl; dz /= dl;
+
+    const tx = -(rx * cx + ry * cyPos + rz * cz);
+    const ty = -(dx * cx + dy * cyPos + dz * cz);
+    const tz = -(fx * cx + fy * cyPos + fz * cz);
+
+    // Column-major 4x4 matrix
+    return new Float32Array([
+        rx, dx, fx, 0.0,
+        ry, dy, fy, 0.0,
+        rz, dz, fz, 0.0,
+        tx, ty, tz, 1.0,
+    ]);
+}
+
+function buildOpenCVProj(fx, fy, width, height) {
+    const znear = 0.1;
+    const zfar = 400.0;
+    return new Float32Array([
+        (2.0 * fx) / Math.max(width, 1.0), 0.0, 0.0, 0.0,
+        0.0, -(2.0 * fy) / Math.max(height, 1.0), 0.0, 0.0,
+        0.0, 0.0, zfar / (zfar - znear), 1.0,
+        0.0, 0.0, -(zfar * znear) / (zfar - znear), 0.0,
+    ]);
+}
+
+class GaussianSplatRenderer {
+    constructor(canvas, onSortReady) {
+        this.canvas = canvas;
+        this.onSortReady = onSortReady;
+        this.gl = null;
+        this.extInst = null;
+        this.program = null;
+        this.uniforms = {};
+        this.attribs = {};
+        this.quadBuf = null;
+        this.indexBuf = null;
+        this.tex0 = null;
+        this.tex1 = null;
+        this.tex2 = null;
+        this.texCol = null;
+        this.texW = 1024;
+        this.texH = 1;
+        this.count = 0;
+        this.srcW = 1024;
+        this.srcH = 1024;
+        this.srcFx = 1000;
+        this.pivotZ = 6.0;
+        this.worker = null;
+        this.workerUrl = null;
+        this.supported = true;
+        this.ready = false;
+    }
+
+    _ensureContext() {
+        if (this.gl) return true;
+        const gl = this.canvas.getContext("webgl", {
+            alpha: true,
+            antialias: false,
+            depth: false,
+            premultipliedAlpha: true,
+            preserveDrawingBuffer: true,
+        }) || this.canvas.getContext("experimental-webgl", {
+            alpha: true,
+            antialias: false,
+            depth: false,
+            premultipliedAlpha: true,
+            preserveDrawingBuffer: true,
+        });
+        if (!gl) {
+            this.supported = false;
+            return false;
+        }
+        const extInst = gl.getExtension("ANGLE_instanced_arrays");
+        const extFloat = gl.getExtension("OES_texture_float");
+        const vTexUnits = gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) || 0;
+        if (!extInst || !extFloat || vTexUnits < 4) {
+            console.warn("[CameraAdjust/3DGS] Missing WebGL 1.0 extensions:", {
+                ANGLE_instanced_arrays: !!extInst,
+                OES_texture_float: !!extFloat,
+                MAX_VERTEX_TEXTURE_IMAGE_UNITS: vTexUnits,
+            });
+            this.supported = false;
+            return false;
+        }
+        this.gl = gl;
+        this.extInst = extInst;
+        this.program = createProgram(gl, SPLAT_VERTEX_SHADER, SPLAT_FRAGMENT_SHADER);
+        gl.useProgram(this.program);
+
+        const uNames = ["u_tex0", "u_tex1", "u_tex2", "u_texCol", "u_texW", "u_texH", "u_view", "u_proj", "u_viewport", "u_focal"];
+        for (const n of uNames) this.uniforms[n] = gl.getUniformLocation(this.program, n);
+        this.attribs.quadPos = gl.getAttribLocation(this.program, "a_quadPos");
+        this.attribs.index = gl.getAttribLocation(this.program, "a_index");
+
+        this.quadBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-2, -2, 2, -2, 2, 2, -2, 2]), gl.STATIC_DRAW);
+
+        this.indexBuf = gl.createBuffer();
+        return true;
+    }
+
+    _makeTex(unit, width, height, type, data) {
+        const gl = this.gl;
+        const tex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, type, data);
+        return tex;
+    }
+
+    load(arrayBuffer, meta) {
+        this.disposeResources();
+        if (!this._ensureContext()) return false;
+        const gl = this.gl;
+
+        const rowLength = 32;
+        const count = Math.floor(arrayBuffer.byteLength / rowLength);
+        if (count <= 0) return false;
+
+        this.count = count;
+        this.srcW = Number(meta.splat_width || meta.width || 1024);
+        this.srcH = Number(meta.splat_height || meta.height || 1024);
+        this.srcFx = Number(meta.splat_focal_px || this.srcW);
+        this.pivotZ = Number(meta.splat_pivot_z || 6.0);
+
+        const texW = 1024;
+        const texH = Math.max(1, Math.ceil(count / texW));
+        this.texW = texW;
+        this.texH = texH;
+        const texPixels = texW * texH;
+
+        const fBuf = new Float32Array(arrayBuffer);
+        const uBuf = new Uint8Array(arrayBuffer);
+
+        const d0 = new Float32Array(texPixels * 4);
+        const d1 = new Float32Array(texPixels * 4);
+        const d2 = new Float32Array(texPixels * 4);
+        const col = new Uint8Array(texPixels * 4);
+        const positions = new Float32Array(count * 3);
+        const initZ = new Float32Array(count);
+
+        for (let i = 0; i < count; i++) {
+            const fOff = i * 8;
+            const uOff = i * 32;
+            const px = fBuf[fOff];
+            const py = fBuf[fOff + 1];
+            const pz = fBuf[fOff + 2];
+            positions[i * 3] = px;
+            positions[i * 3 + 1] = py;
+            positions[i * 3 + 2] = pz;
+            initZ[i] = pz;
+
+            const sx = fBuf[fOff + 3];
+            const sy = fBuf[fOff + 4];
+            const sz = fBuf[fOff + 5];
+
+            const rw = (uBuf[uOff + 28] - 128) / 128.0;
+            const rx = (uBuf[uOff + 29] - 128) / 128.0;
+            const ry = (uBuf[uOff + 30] - 128) / 128.0;
+            const rz = (uBuf[uOff + 31] - 128) / 128.0;
+
+            // Columns of rotation matrix R scaled by (sx, sy, sz): M = R * S
+            const m00 = (1.0 - 2.0 * (ry * ry + rz * rz)) * sx;
+            const m10 = (2.0 * (rx * ry + rw * rz)) * sx;
+            const m20 = (2.0 * (rx * rz - rw * ry)) * sx;
+
+            const m01 = (2.0 * (rx * ry - rw * rz)) * sy;
+            const m11 = (1.0 - 2.0 * (rx * rx + rz * rz)) * sy;
+            const m21 = (2.0 * (ry * rz + rw * rx)) * sy;
+
+            const m02 = (2.0 * (rx * rz + rw * ry)) * sz;
+            const m12 = (2.0 * (ry * rz - rw * rx)) * sz;
+            const m22 = (1.0 - 2.0 * (rx * rx + ry * ry)) * sz;
+
+            const c00 = m00 * m00 + m01 * m01 + m02 * m02;
+            const c01 = m00 * m10 + m01 * m11 + m02 * m12;
+            const c02 = m00 * m20 + m01 * m21 + m02 * m22;
+            const c11 = m10 * m10 + m11 * m11 + m12 * m12;
+            const c12 = m10 * m20 + m11 * m21 + m12 * m22;
+            const c22 = m20 * m20 + m21 * m21 + m22 * m22;
+
+            const o4 = i * 4;
+            d0[o4] = px; d0[o4 + 1] = py; d0[o4 + 2] = pz; d0[o4 + 3] = c00;
+            d1[o4] = c01; d1[o4 + 1] = c02; d1[o4 + 2] = c11; d1[o4 + 3] = c12;
+            d2[o4] = c22;
+
+            col[o4] = uBuf[uOff + 24];
+            col[o4 + 1] = uBuf[uOff + 25];
+            col[o4 + 2] = uBuf[uOff + 26];
+            col[o4 + 3] = uBuf[uOff + 27];
+        }
+
+        this.tex0 = this._makeTex(0, texW, texH, gl.FLOAT, d0);
+        this.tex1 = this._makeTex(1, texW, texH, gl.FLOAT, d1);
+        this.tex2 = this._makeTex(2, texW, texH, gl.FLOAT, d2);
+        this.texCol = this._makeTex(3, texW, texH, gl.UNSIGNED_BYTE, col);
+
+        // Initial front-to-back sort synchronously so the very first frame at yaw=0 is crisp
+        const initIdx = new Int32Array(count);
+        for (let i = 0; i < count; i++) initIdx[i] = i;
+        // Fast 16-bit counting sort by z on main thread (takes ~6 ms once)
+        let minZ = Infinity, maxZ = -Infinity;
+        for (let i = 0; i < count; i++) {
+            const z = initZ[i];
+            if (z < minZ) minZ = z;
+            if (z > maxZ) maxZ = z;
+        }
+        const order = new Float32Array(count);
+        if (maxZ > minZ) {
+            const counts = new Uint32Array(65536);
+            const starts = new Uint32Array(65536);
+            const inv = 65535.0 / (maxZ - minZ);
+            for (let i = 0; i < count; i++) {
+                let b = ((initZ[i] - minZ) * inv) | 0;
+                if (b < 0) b = 0;
+                else if (b > 65535) b = 65535;
+                initIdx[i] = b;
+                counts[b]++;
+            }
+            for (let b = 1; b < 65536; b++) starts[b] = starts[b - 1] + counts[b - 1];
+            for (let i = 0; i < count; i++) order[starts[initIdx[i]]++] = i;
+        } else {
+            for (let i = 0; i < count; i++) order[i] = i;
+        }
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.indexBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, order, gl.DYNAMIC_DRAW);
+
+        // Start inline Blob Web Worker for async 60 FPS depth sorting
+        this.workerUrl = URL.createObjectURL(new Blob([createSplatSortWorkerSource()], { type: "application/javascript" }));
+        this.worker = new Worker(this.workerUrl);
+        this.worker.onmessage = (ev) => {
+            if (!this.gl || !this.indexBuf || !this.ready) return;
+            const sorted = ev.data && ev.data.order;
+            if (!sorted || sorted.length !== this.count) return;
+            this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.indexBuf);
+            this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, sorted);
+            if (this.onSortReady) this.onSortReady();
+        };
+        this.worker.postMessage({ type: "init", positions: positions.buffer, count }, [positions.buffer]);
+
+        this.ready = true;
+        return true;
+    }
+
+    render(targetW, targetH, yawDeg, pitchDeg, zoomPct, fillViewport) {
+        if (!this.ready || !this.gl || !this.program) return;
+        const gl = this.gl;
+        const w = Math.max(1, Math.floor(targetW));
+        const h = Math.max(1, Math.floor(targetH));
+        if (this.canvas.width !== w || this.canvas.height !== h) {
+            this.canvas.width = w;
+            this.canvas.height = h;
+        }
+
+        const scale = fillViewport
+            ? w / Math.max(this.srcW, 1.0)
+            : Math.min(w / Math.max(this.srcW, 1.0), h / Math.max(this.srcH, 1.0));
+        const fx = this.srcFx * scale;
+        const fy = this.srcFx * scale;
+
+        const view = buildOpenCVOrbitView(yawDeg, pitchDeg, zoomPct, this.pivotZ);
+        const proj = buildOpenCVProj(fx, fy, w, h);
+
+        if (this.worker) {
+            this.worker.postMessage({
+                type: "sort",
+                viewZ: [view[2], view[6], view[10], view[14]],
+            });
+        }
+
+        gl.viewport(0, 0, w, h);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.disable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        // Front-to-back Porter-Duff under operator
+        gl.blendFuncSeparate(gl.ONE_MINUS_DST_ALPHA, gl.ONE, gl.ONE_MINUS_DST_ALPHA, gl.ONE);
+        gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+
+        gl.useProgram(this.program);
+
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.tex0); gl.uniform1i(this.uniforms.u_tex0, 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.tex1); gl.uniform1i(this.uniforms.u_tex1, 1);
+        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.tex2); gl.uniform1i(this.uniforms.u_tex2, 2);
+        gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.texCol); gl.uniform1i(this.uniforms.u_texCol, 3);
+
+        gl.uniform1f(this.uniforms.u_texW, this.texW);
+        gl.uniform1f(this.uniforms.u_texH, this.texH);
+        gl.uniformMatrix4fv(this.uniforms.u_view, false, view);
+        gl.uniformMatrix4fv(this.uniforms.u_proj, false, proj);
+        gl.uniform2f(this.uniforms.u_viewport, w, h);
+        gl.uniform2f(this.uniforms.u_focal, fx, fy);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+        gl.enableVertexAttribArray(this.attribs.quadPos);
+        gl.vertexAttribPointer(this.attribs.quadPos, 2, gl.FLOAT, false, 0, 0);
+        this.extInst.vertexAttribDivisorANGLE(this.attribs.quadPos, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.indexBuf);
+        gl.enableVertexAttribArray(this.attribs.index);
+        gl.vertexAttribPointer(this.attribs.index, 1, gl.FLOAT, false, 0, 0);
+        this.extInst.vertexAttribDivisorANGLE(this.attribs.index, 1);
+
+        this.extInst.drawArraysInstancedANGLE(gl.TRIANGLE_FAN, 0, 4, this.count);
+    }
+
+    captureDataUrl(outW, outH, yawDeg, pitchDeg, zoomPct) {
+        if (!this.ready || !this.gl) return "";
+        const prevW = this.canvas.width;
+        const prevH = this.canvas.height;
+        this.render(outW, outH, yawDeg, pitchDeg, zoomPct, true);
+        let dataUrl = "";
+        try {
+            // Composite onto opaque dark background since alpha stores transmittance
+            const comp = document.createElement("canvas");
+            comp.width = outW;
+            comp.height = outH;
+            const ctx = comp.getContext("2d");
+            if (ctx) {
+                ctx.fillStyle = "#12141a";
+                ctx.fillRect(0, 0, outW, outH);
+                ctx.drawImage(this.canvas, 0, 0, outW, outH);
+                dataUrl = comp.toDataURL("image/png");
+            }
+        } catch (err) {
+            console.warn("[CameraAdjust/3DGS] captureDataUrl failed:", err);
+        }
+        this.render(prevW, prevH, yawDeg, pitchDeg, zoomPct, false);
+        return dataUrl;
+    }
+
+    disposeResources() {
+        this.ready = false;
+        if (this.worker) {
+            try { this.worker.terminate(); } catch {}
+            this.worker = null;
+        }
+        if (this.workerUrl) {
+            try { URL.revokeObjectURL(this.workerUrl); } catch {}
+            this.workerUrl = null;
+        }
+        if (this.gl) {
+            const gl = this.gl;
+            for (const k of ["tex0", "tex1", "tex2", "texCol"]) {
+                if (this[k]) {
+                    try { gl.deleteTexture(this[k]); } catch {}
+                    this[k] = null;
+                }
+            }
+        }
+        this.count = 0;
+    }
+
+    dispose() {
+        this.disposeResources();
+        if (this.gl) {
+            const gl = this.gl;
+            if (this.quadBuf) { try { gl.deleteBuffer(this.quadBuf); } catch {} this.quadBuf = null; }
+            if (this.indexBuf) { try { gl.deleteBuffer(this.indexBuf); } catch {} this.indexBuf = null; }
+            if (this.program) { try { gl.deleteProgram(this.program); } catch {} this.program = null; }
+            try {
+                const lose = gl.getExtension("WEBGL_lose_context");
+                if (lose) lose.loseContext();
+            } catch {}
+            this.gl = null;
+            this.extInst = null;
+        }
+    }
+}
+
 function createCameraAdjustWidget(node) {
     const styleId = "camera-adjust-styles-v3-live";
     if (!document.getElementById(styleId)) {
@@ -699,6 +1350,32 @@ function createCameraAdjustWidget(node) {
                 width: 100%;
                 height: 100%;
             }
+            .ca-splat-canvas {
+                position: absolute;
+                inset: 0;
+                display: none;
+            }
+            .ca-splat-toggle {
+                border: 1px solid #38bdf8;
+                border-radius: 999px;
+                padding: 1px 7px;
+                font-size: 9.5px;
+                font-weight: 700;
+                background: rgba(56, 189, 248, 0.14);
+                color: #7dd3fc;
+                cursor: pointer;
+            }
+            .ca-splat-toggle.depth {
+                border-color: #4b5563;
+                background: rgba(148, 163, 184, 0.12);
+                color: #cbd5e1;
+            }
+            .ca-splat-toggle.pending {
+                border-color: rgba(245, 158, 11, 0.55);
+                background: rgba(245, 158, 11, 0.14);
+                color: #fbbf24;
+            }
+            .ca-splat-toggle:disabled { opacity: 0.55; cursor: default; }
             .ca-gizmo-canvas {
                 position: absolute;
                 z-index: 4;
@@ -710,6 +1387,7 @@ function createCameraAdjustWidget(node) {
             }
             .ca-live-img {
                 position: absolute;
+                z-index: 2;
                 inset: 0;
                 width: 100%;
                 height: 100%;
@@ -931,6 +1609,7 @@ function createCameraAdjustWidget(node) {
             <div class="ca-badges">
                 <span class="ca-badge" data-role="status">Idle</span>
                 <span class="ca-badge mode25d" data-role="depth-badge">2.5D</span>
+                <button class="ca-splat-toggle depth" type="button" data-role="splat-toggle" title="Toggle between Apple SHARP 3DGS viewer and 2.5D Depth fallback" style="display:none">2.5D</button>
                 <span class="ca-badge zone" data-role="zone-badge">Center</span>
                 <select class="ca-draft-select" data-role="draft-orientation" title="Draft orientation of the main subject (from the local VLM). Change it if the detected view is wrong." style="display:none"></select>
             </div>
@@ -938,6 +1617,7 @@ function createCameraAdjustWidget(node) {
         </div>
         <div class="ca-viewport" data-role="viewport">
             <canvas class="ca-gl-canvas" data-role="gl"></canvas>
+            <canvas class="ca-gl-canvas ca-splat-canvas" data-role="splat-gl"></canvas>
             <canvas class="ca-gizmo-canvas" width="96" height="96" data-role="gizmo"></canvas>
             <div class="ca-anchor-dot" data-role="anchor-dot"></div>
             <img class="ca-live-img" data-role="live-img" alt="" draggable="false">
@@ -986,6 +1666,8 @@ function createCameraAdjustWidget(node) {
     const zoneBadge = q("zone-badge");
     const viewport = q("viewport");
     const glCanvas = q("gl");
+    const splatCanvas = q("splat-gl");
+    const splatToggleBtn = q("splat-toggle");
     const gizmoCanvas = q("gizmo");
     const anchorDot = q("anchor-dot");
     const emptyMsg = q("empty");
@@ -1051,6 +1733,18 @@ function createCameraAdjustWidget(node) {
         pinned: false,
         pinnedMesh: null, // pinned live preview snapshot
         compareDraft: false,
+        // Option 4: Apple SHARP 3DGS
+        preview3dMode: "3DGS (SHARP)",
+        splatStatus: "off", // off | pending | loading | ready | error
+        splatReady: false,
+        splatCount: 0,
+        splatMeta: null,
+        sharpTimeS: 0,
+        sharpVramGb: 0,
+        sharpDtype: "",
+        sharpError: "",
+        use3dgs: true,
+        splatFetchSeq: 0,
     };
 
     if (draftSelect) {
@@ -1180,6 +1874,106 @@ function createCameraAdjustWidget(node) {
     }
 
     initWebGL();
+
+    const splatRenderer = new GaussianSplatRenderer(splatCanvas, () => {
+        if (usingSplatNow()) {
+            const rect = viewport.getBoundingClientRect();
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            splatRenderer.render(Math.max(120, rect.width * dpr), Math.max(120, rect.height * dpr), state.yaw, state.pitch, state.zoom, false);
+        }
+    });
+
+    function usingSplatNow() {
+        return Boolean(state.use3dgs && state.splatReady && splatRenderer.ready && !state.pinned);
+    }
+
+    function updateSplatChrome() {
+        if (!splatToggleBtn) return;
+        const show = state.splatStatus !== "off" || state.splatReady;
+        splatToggleBtn.style.display = show ? "" : "none";
+        if (state.splatStatus === "pending" || state.splatStatus === "loading") {
+            splatToggleBtn.className = "ca-splat-toggle pending";
+            splatToggleBtn.textContent = "SHARP...";
+            splatToggleBtn.title = "Building 3D Gaussian Splatting scene with Apple SHARP...";
+            splatToggleBtn.disabled = true;
+        } else if (state.splatStatus === "error") {
+            splatToggleBtn.className = "ca-splat-toggle depth";
+            splatToggleBtn.textContent = "2.5D (fallback)";
+            splatToggleBtn.title = state.sharpError ? ("SHARP failed: " + state.sharpError) : "SHARP unavailable; using 2.5D Depth.";
+            splatToggleBtn.disabled = true;
+        } else if (state.splatReady) {
+            splatToggleBtn.disabled = false;
+            if (state.use3dgs) {
+                splatToggleBtn.className = "ca-splat-toggle";
+                splatToggleBtn.textContent = "3DGS";
+                splatToggleBtn.title = `Apple SHARP 3DGS (${Math.round(state.splatCount / 1000)}k splats, ${state.sharpDtype || "fp16"}, ${state.sharpTimeS.toFixed(2)}s, ${state.sharpVramGb.toFixed(1)} GB). Click for 2.5D Depth fallback.`;
+            } else {
+                splatToggleBtn.className = "ca-splat-toggle depth";
+                splatToggleBtn.textContent = "2.5D";
+                splatToggleBtn.title = "Using 2.5D Depth fallback. Click to switch back to 3DGS (SHARP).";
+            }
+        }
+    }
+
+    if (splatToggleBtn) {
+        splatToggleBtn.addEventListener("click", (e) => {
+            e.preventDefault();
+            if (!state.splatReady) return;
+            state.use3dgs = !state.use3dgs;
+            refreshAll();
+        });
+    }
+
+    async function fetchAndLoadSplat(meta) {
+        const seq = ++state.splatFetchSeq;
+        state.splatStatus = "loading";
+        state.splatMeta = meta;
+        updateSplatChrome();
+        try {
+            const resp = await api.fetchApi(`/camera_adjust/splat/${encodeURIComponent(String(node.id))}?t=${Date.now()}`);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const buf = await resp.arrayBuffer();
+            if (seq !== state.splatFetchSeq || !state.waiting) return;
+            const ok = splatRenderer.load(buf, meta);
+            if (!ok) {
+                state.splatStatus = "error";
+                state.splatReady = false;
+                state.sharpError = splatRenderer.supported ? "Empty/invalid splat buffer" : "WebGL 1.0 float/instancing unavailable";
+            } else {
+                state.splatStatus = "ready";
+                state.splatReady = true;
+                state.splatCount = Number(meta.splat_count || Math.floor(buf.byteLength / 32));
+                state.sharpTimeS = Number(meta.sharp_time_s || 0);
+                state.sharpVramGb = Number(meta.sharp_vram_gb || 0);
+                state.sharpDtype = String(meta.sharp_dtype || "");
+                state.sharpError = "";
+            }
+        } catch (err) {
+            if (seq !== state.splatFetchSeq) return;
+            state.splatStatus = "error";
+            state.splatReady = false;
+            state.sharpError = String(err && err.message ? err.message : err);
+        }
+        refreshAll();
+    }
+
+    function handleSplatReady(data) {
+        if (!state.waiting) return;
+        if (data && data.splat_ready) {
+            fetchAndLoadSplat(data);
+        }
+    }
+
+    function handleSplatStatus(data) {
+        if (!data) return;
+        state.splatStatus = data.splat_status || state.splatStatus;
+        state.sharpError = data.sharp_error || "";
+        if (state.splatStatus === "error") {
+            state.splatReady = false;
+            splatRenderer.disposeResources();
+        }
+        refreshAll();
+    }
 
     // Which mesh to draw: the original draft at absolute angles, or the latest / pinned live
     // preview tilted by the RELATIVE camera change since that preview was rendered.
@@ -1351,17 +2145,28 @@ function createCameraAdjustWidget(node) {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const vw = Math.max(120, rect.width * dpr);
         const vh = Math.max(120, rect.height * dpr);
-        renderFrame(vw, vh, false);
-        drawOrbitGizmo(gizmoCanvas, state.yaw, state.pitch, state.zoom, state.hasDepth);
+        const use3dgs = usingSplatNow();
+        splatCanvas.style.display = use3dgs ? "block" : "none";
+        glCanvas.style.display = use3dgs ? "none" : "block";
+        if (use3dgs) {
+            splatRenderer.render(vw, vh, state.yaw, state.pitch, state.zoom, false);
+        } else {
+            renderFrame(vw, vh, false);
+        }
+        drawOrbitGizmo(gizmoCanvas, state.yaw, state.pitch, state.zoom, state.hasDepth || use3dgs);
+        updateSplatChrome();
         updateLiveChrome();
     }
 
     function captureCleanPreviewDataUrl() {
-        if (!gl || !state.hasImage) return "";
         const maxSide = 1024;
         const scale = maxSide / Math.max(state.imgW, state.imgH, 1);
         const cw = Math.max(64, Math.round(state.imgW * Math.min(1, scale)));
         const ch = Math.max(64, Math.round(state.imgH * Math.min(1, scale)));
+        if (usingSplatNow()) {
+            return splatRenderer.captureDataUrl(cw, ch, state.yaw, state.pitch, state.zoom);
+        }
+        if (!gl || !state.hasImage) return "";
 
         const prevW = glCanvas.width;
         const prevH = glCanvas.height;
@@ -1828,6 +2633,14 @@ function createCameraAdjustWidget(node) {
         state.autoLive = state.liveMode === "Auto on Release";
         state.previewSize = Number(data.preview_size) || 384;
         state.previewSteps = Number(data.preview_steps) || 3;
+        state.preview3dMode = typeof data.preview_3d_mode === "string" ? data.preview_3d_mode : "3DGS (SHARP)";
+        state.use3dgs = state.preview3dMode === "3DGS (SHARP)";
+        state.splatStatus = typeof data.splat_status === "string" ? data.splat_status : "off";
+        state.splatReady = false;
+        state.splatCount = 0;
+        state.sharpError = typeof data.sharp_error === "string" ? data.sharp_error : "";
+        state.splatFetchSeq++;
+        splatRenderer.disposeResources();
 
         if (data.preview_image) {
             try {
@@ -1857,6 +2670,9 @@ function createCameraAdjustWidget(node) {
             state.pivotDepth = 0.5;
         }
 
+        if (data.splat_ready) {
+            fetchAndLoadSplat(data);
+        }
         refreshAll();
     }
 
@@ -1867,6 +2683,10 @@ function createCameraAdjustWidget(node) {
         stopLivePolling();
         state.liveRendering = false;
         state.liveActiveReq = null;
+        state.splatFetchSeq++;
+        state.splatReady = false;
+        if (state.splatStatus === "loading" || state.splatStatus === "pending") state.splatStatus = "off";
+        splatRenderer.dispose();
         refreshAll();
     }
 
@@ -1887,6 +2707,10 @@ function createCameraAdjustWidget(node) {
                 && liveImg.style.display !== "none";
             previewB64 = liveShown ? state.live.src : captureCleanPreviewDataUrl();
         }
+        // Release WebGL 3DGS VRAM & sort worker immediately before Pass 2 runs
+        state.splatFetchSeq++;
+        state.splatReady = false;
+        splatRenderer.dispose();
 
         try {
             const resp = await api.fetchApi("/camera_adjust/resume", {
@@ -2117,9 +2941,13 @@ function createCameraAdjustWidget(node) {
         handlePreviewReady,
         handlePreviewStatus,
         applySceneCard,
+        handleSplatReady,
+        handleSplatStatus,
         dispose() {
             cancelLiveDebounce();
             stopLivePolling();
+            state.splatFetchSeq++;
+            splatRenderer.dispose();
             resizeObserver.disconnect();
         },
         async syncFromServer() {
@@ -2183,6 +3011,24 @@ app.registerExtension({
             const ctrl = findControllerByNodeId(data.node_id);
             if (ctrl && ctrl.handlePreviewStatus) {
                 ctrl.handlePreviewStatus(data);
+            }
+        });
+
+        api.addEventListener("camera_adjust.splat_ready", (event) => {
+            const data = event.detail;
+            if (!data || data.node_id === undefined) return;
+            const ctrl = findControllerByNodeId(data.node_id);
+            if (ctrl && ctrl.handleSplatReady) {
+                ctrl.handleSplatReady(data);
+            }
+        });
+
+        api.addEventListener("camera_adjust.splat_status", (event) => {
+            const data = event.detail;
+            if (!data || data.node_id === undefined) return;
+            const ctrl = findControllerByNodeId(data.node_id);
+            if (ctrl && ctrl.handleSplatStatus) {
+                ctrl.handleSplatStatus(data);
             }
         });
 

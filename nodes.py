@@ -30,6 +30,7 @@ from .depth_utils import resolve_depth_map
 from . import prerender_utils
 from . import depth_utils
 from . import vlm_utils
+from . import sharp_utils
 
 logger = logging.getLogger("ComfyUI-CameraAdjust")
 
@@ -316,10 +317,29 @@ def _register_routes() -> bool:
                 "preview": dict(latest) if latest else None,
             })
 
+    @routes.get("/camera_adjust/splat/{node_id}")
+    async def _get_splat(request):
+        """Serve the binary 32-byte .splat buffer for a paused node."""
+        node_id = str(request.match_info.get("node_id", ""))
+        with _state_lock:
+            state = _node_states.get(node_id)
+            data = state.get("splat_bytes") if state is not None else None
+            count = int(state["payload"].get("splat_count", 0)) if state is not None else 0
+        if not data:
+            return web.Response(status=404, text="Splat not ready")
+        return web.Response(
+            body=data,
+            content_type="application/octet-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Splat-Count": str(count),
+            },
+        )
+
     _routes_registered = True
     logger.info(
         "[CameraAdjust] Registered /camera_adjust/resume, /camera_adjust/state, "
-        "/camera_adjust/render_preview, /camera_adjust/pin_preview and /camera_adjust/preview routes."
+        "/camera_adjust/render_preview, /camera_adjust/pin_preview, /camera_adjust/preview and /camera_adjust/splat/{node_id} routes."
     )
     return True
 
@@ -935,6 +955,50 @@ def _run_vlm_analysis(state: Dict[str, Any]) -> None:
     })
 
 
+def _run_sharp_splat(state: Dict[str, Any]) -> None:
+    """Run Apple SHARP once on the execution thread when a pause starts."""
+    node_id = state["node_id"]
+    payload = state["payload"]
+    try:
+        res = sharp_utils.predict_splat(state["draft_image"])
+        with _state_lock:
+            if state.get("resumed"):
+                return
+            state["splat_bytes"] = res["splat_bytes"]
+            meta = {
+                "has_splat": True,
+                "splat_ready": True,
+                "splat_status": "ready",
+                "splat_count": int(res["splat_count"]),
+                "splat_total_count": int(res["total_count"]),
+                "splat_bytes": int(res["bytes_size"]),
+                "splat_focal_px": float(res["focal_px"]),
+                "splat_pivot_z": float(res["pivot_z"]),
+                "splat_width": int(res["width"]),
+                "splat_height": int(res["height"]),
+                "sharp_time_s": float(res["inference_s"]),
+                "sharp_total_s": float(res["total_s"]),
+                "sharp_vram_gb": float(res["peak_vram_gb"]),
+                "sharp_dtype": str(res["dtype"]),
+                "sharp_error": "",
+            }
+            payload.update(meta)
+        _send_ws_event("camera_adjust.splat_ready", {"node_id": node_id, **meta})
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        logger.exception("[CameraAdjust] SHARP 3DGS failed on node %s — falling back to 2.5D Depth: %s", node_id, err_msg)
+        with _state_lock:
+            state["splat_bytes"] = None
+            meta = {
+                "has_splat": False,
+                "splat_ready": False,
+                "splat_status": "error",
+                "sharp_error": err_msg,
+            }
+            payload.update(meta)
+        _send_ws_event("camera_adjust.splat_status", {"node_id": node_id, **meta})
+
+
 def _wait_for_user(state: Dict[str, Any]) -> Dict[str, Any]:
     """Pause loop on the execution thread.
 
@@ -943,6 +1007,11 @@ def _wait_for_user(state: Dict[str, Any]) -> Dict[str, Any]:
     here, on the execution thread, so it can never race other GPU work.
     """
     wake: threading.Event = state["wake_event"]
+    if state.get("sharp_pending"):
+        state["sharp_pending"] = False
+        _raise_if_interrupted()
+        if not state.get("resumed"):
+            _run_sharp_splat(state)
     if state.get("vlm_pending"):
         state["vlm_pending"] = False
         _raise_if_interrupted()
@@ -990,6 +1059,7 @@ class InteractiveCameraAdjust:
     ]
     LIVE_PREVIEW_MODES = list(prerender_utils.LIVE_PREVIEW_MODES)
     VLM_MODES = list(vlm_utils.VLM_MODES)
+    PREVIEW_3D_MODES = list(sharp_utils.PREVIEW_3D_MODES)
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -1029,6 +1099,13 @@ class InteractiveCameraAdjust:
                 "clip": ("CLIP", {"tooltip": "CLIP loaded with type krea2. Needed for the live preview."}),
                 "vae": ("VAE", {"tooltip": "VAE used by Pass 1. Needed for the live preview."}),
                 "negative": ("CONDITIONING", {"tooltip": "Optional negative conditioning for live previews. If omitted, an empty prompt is encoded."}),
+                "preview_3d_mode": (
+                    cls.PREVIEW_3D_MODES,
+                    {
+                        "default": sharp_utils.PREVIEW_3D_SHARP,
+                        "tooltip": "Interactive viewport backend: 3DGS (SHARP) builds a single-image 3D Gaussian Splatting scene (~1s on RTX 5070 Ti fp16) with 2.5D Depth as instant fallback.",
+                    },
+                ),
             },
             "hidden": {
                 "node_id": "UNIQUE_ID",
@@ -1069,6 +1146,7 @@ class InteractiveCameraAdjust:
         vae=None,
         negative=None,
         vlm_mode: str = vlm_utils.VLM_AUTO,
+        preview_3d_mode: str = sharp_utils.PREVIEW_3D_SHARP,
         node_id: str = "0",
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, str, int]:
         node_id = str(node_id)
@@ -1142,9 +1220,24 @@ class InteractiveCameraAdjust:
             "scene_card": None,
             "vlm_mode": vlm_utils.normalize_vlm_mode(vlm_mode),
             "vlm_status": "pending" if vlm_utils.normalize_vlm_mode(vlm_mode) != vlm_utils.VLM_OFF else "off",
+            "preview_3d_mode": sharp_utils.normalize_preview_3d_mode(preview_3d_mode),
+            "has_splat": False,
+            "splat_ready": False,
+            "splat_status": "pending" if sharp_utils.normalize_preview_3d_mode(preview_3d_mode) == sharp_utils.PREVIEW_3D_SHARP else "off",
+            "splat_count": 0,
+            "splat_total_count": 0,
+            "splat_bytes": 0,
+            "splat_focal_px": 0.0,
+            "splat_pivot_z": 0.0,
+            "sharp_time_s": 0.0,
+            "sharp_vram_gb": 0.0,
+            "sharp_dtype": "",
+            "sharp_error": "",
         }
 
         vlm_norm = vlm_utils.normalize_vlm_mode(vlm_mode)
+        p3d_norm = sharp_utils.normalize_preview_3d_mode(preview_3d_mode)
+        want_sharp = (p3d_norm == sharp_utils.PREVIEW_3D_SHARP)
 
         event = threading.Event()
         state: Dict[str, Any] = {
@@ -1179,6 +1272,8 @@ class InteractiveCameraAdjust:
             "vlm_mode": vlm_norm,
             "vlm_status": "pending" if vlm_norm != vlm_utils.VLM_OFF else "off",
             "vlm_pending": vlm_norm != vlm_utils.VLM_OFF,
+            "sharp_pending": want_sharp,
+            "splat_bytes": None,
             "live_ctx": {
                 "model": model,
                 "clip": clip,
@@ -1204,6 +1299,7 @@ class InteractiveCameraAdjust:
             result = _wait_for_user(state)
         finally:
             with _state_lock:
+                state["splat_bytes"] = None
                 if _node_states.get(node_id) is state:
                     _node_states.pop(node_id, None)
             _send_ws_event("camera_adjust.resumed", {"node_id": node_id})
