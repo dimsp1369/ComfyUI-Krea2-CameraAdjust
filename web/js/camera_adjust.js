@@ -307,6 +307,23 @@ function sceneViewPhrase(targetAz, sceneCard) {
     };
 }
 
+const REF3D_FAITHFUL_BASE_PROMPT = "Faithfully re-render and refine the exact 3D camera viewpoint, perspective, framing, and placement of all subjects and objects shown in Image 1. Transfer the sharp details, character identity, clothing, vehicle or object design, textures, lighting, colors, and visual style from Image 2, and naturally reconstruct any soft or blurred background regions to match Image 2 without altering the camera angle or rotating subjects away from Image 1.";
+
+function build3dRefPrompt(scenePrompt = "", sceneCard = null, promptStyle = "Universal Edit (Preserve Scene)") {
+    const s = String(promptStyle || "").trim().toLowerCase();
+    const isShort = s === "short" || s === "camera" || s === "camera only" || s === "camera only (short)" || s === "short camera only";
+    if (isShort) return REF3D_FAITHFUL_BASE_PROMPT;
+    const spOriginal = String(scenePrompt || "").trim();
+    const hasStyleSummary = Boolean(cardText(sceneCard, "style_summary", ""));
+    const details = (spOriginal || hasStyleSummary)
+        ? sanitizeScenePromptForRotation(spOriginal, 90.0, sceneCard)
+        : "";
+    if (!details) return REF3D_FAITHFUL_BASE_PROMPT;
+    let tail = details.replace(/\s+$/, "");
+    if (tail && !/[.!?]$/.test(tail)) tail += ".";
+    return `${REF3D_FAITHFUL_BASE_PROMPT} Style & environment details: ${tail}`;
+}
+
 function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, scenePrompt = "", sceneCard = null, draftOrientation = null, panX = 0, panY = 0) {
     const hc = Math.max(-180, Math.min(180, Number(h) || 0));
     const vc = Math.max(-60, Math.min(60, Number(v) || 0));
@@ -1883,10 +1900,10 @@ function createCameraAdjustWidget(node) {
                 <input class="ca-slider" type="range" min="-100" max="100" step="1" value="0" data-role="pan-y">
                 <span class="ca-slider-val" data-role="pan-y-val">0%</span>
             </div>
-            <div class="ca-slider-row muted" data-role="denoise-row" title="How strongly Krea 2 re-renders the 3DGS view (0.75 = tighter geometry lock, 0.85 = more creative)">
+            <div class="ca-slider-row muted" data-role="denoise-row" title="How strongly Krea 2 re-renders the 3DGS view (0.60–0.66 = tighter geometry lock, 0.78–0.85 = more creative)">
                 <span class="ca-slider-label">3D Denoise</span>
-                <input class="ca-slider" type="range" min="0.50" max="1.00" step="0.02" value="0.82" data-role="denoise">
-                <span class="ca-slider-val" data-role="denoise-val">0.82</span>
+                <input class="ca-slider" type="range" min="0.45" max="1.00" step="0.02" value="0.70" data-role="denoise">
+                <span class="ca-slider-val" data-role="denoise-val">0.70</span>
             </div>
             <div class="ca-slider-row muted" data-role="depth-row">
                 <span class="ca-slider-label">3D Depth</span>
@@ -1956,7 +1973,7 @@ function createCameraAdjustWidget(node) {
         zoom: 0,
         panX: 0,
         panY: 0,
-        preview3dDenoise: 0.82,
+        preview3dDenoise: 0.70,
         pickingAnchor: false,
         hasCustomAnchor: false,
         depthStrength: 0.35,
@@ -2133,7 +2150,7 @@ function createCameraAdjustWidget(node) {
     initWebGL();
 
     const REF3D_MAX_YAW_DEG = 85.0;
-    const DEFAULT_PREVIEW_3D_DENOISE = 0.82;
+    const DEFAULT_PREVIEW_3D_DENOISE = 0.70;
 
     function computeFittedDraftRect(viewW, viewH, imgW, imgH) {
         const aspect = Math.max(0.05, (imgW || 1) / Math.max(1, imgH || 1));
@@ -2486,10 +2503,14 @@ function createCameraAdjustWidget(node) {
         const style = getPromptStyleFromNode(node, state.promptStyle);
         const scenePrompt = getScenePromptFromNode(node, state.scenePrompt);
         if (!state.promptManuallyEdited) {
-            const promptText = buildCameraPromptPreview(
-                state.yaw, state.pitch, state.zoom, state.anchorX, state.anchorY, style, scenePrompt,
-                state.sceneCard, state.draftOrientation, state.panX, state.panY
-            );
+            const moved = !isNeutralCamera(state.yaw, state.pitch, state.zoom, state.panX, state.panY);
+            const use3dRefPrompt = moved && want3dRefForYaw(state.yaw);
+            const promptText = use3dRefPrompt
+                ? build3dRefPrompt(scenePrompt, state.sceneCard, style)
+                : buildCameraPromptPreview(
+                    state.yaw, state.pitch, state.zoom, state.anchorX, state.anchorY, style, scenePrompt,
+                    state.sceneCard, state.draftOrientation, state.panX, state.panY
+                );
             promptBox.value = promptText;
         }
         promptBox.classList.toggle("edited", state.promptManuallyEdited);
@@ -3353,7 +3374,7 @@ function createCameraAdjustWidget(node) {
     if (denoiseInput) {
         denoiseInput.addEventListener("pointerdown", () => beginLiveInteraction());
         denoiseInput.addEventListener("input", () => {
-            const v = Math.max(0.5, Math.min(1.0, Number(denoiseInput.value) || DEFAULT_PREVIEW_3D_DENOISE));
+            const v = Math.max(0.45, Math.min(1.0, Number(denoiseInput.value) || DEFAULT_PREVIEW_3D_DENOISE));
             state.preview3dDenoise = Math.round(v * 100) / 100;
             if (denoiseVal) denoiseVal.textContent = state.preview3dDenoise.toFixed(2);
             updateLiveChrome();

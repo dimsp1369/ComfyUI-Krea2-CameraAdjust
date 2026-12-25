@@ -795,7 +795,7 @@
         1,
         "euler",
         "simple",
-        0.82
+        0.7
       ]
     },
     {
@@ -891,7 +891,7 @@
         "text": ""
       },
       "widgets_values": [
-        "HOW TO USE — Krea 2 + Interactive Camera Adjust (3DGS SHARP)\n1. Queue Prompt: Pass 1 generates the draft, then pauses at Interactive Camera Adjust.\n2. Orbit / Zoom / Right-drag Pan / Shift+Click Anchor in the 3DGS viewport.\n3. Tune '3D Denoise' (default 0.82; lower 0.74-0.78 = tighter 3D geometry lock, higher 0.84-0.88 = freer details).\n4. Click Play -> Pass 2 automatically receives:\n   - image1 = hole-filled 3DGS render (Node 13.image)\n   - image2 = original crisp draft (Node 13.preview_image)\n   - latent_image = VAEEncode(3DGS render) + denoise from Node 13.denoise\n   (Outside +/-85 deg yaw or with 3D Ref Off, denoise auto-switches to 1.0.)"
+        "HOW TO USE — Krea 2 + Interactive Camera Adjust (3DGS SHARP)\n1. Queue Prompt: Pass 1 generates the draft, then pauses at Interactive Camera Adjust.\n2. Orbit / Zoom / Right-drag Pan / Shift+Click Anchor in the 3DGS viewport.\n3. Tune '3D Denoise' (default 0.70; lower 0.60-0.66 = tighter 3D geometry lock, higher 0.78-0.85 = freer details).\n4. Click Play -> Pass 2 automatically receives:\n   - image1 = hole-filled 3DGS render (Node 13.image)\n   - image2 = original crisp draft (Node 13.preview_image)\n   - latent_image = VAEEncode(3DGS render) + denoise from Node 13.denoise\n   (Outside +/-85 deg yaw or with 3D Ref Off, denoise auto-switches to 1.0.)"
       ]
     },
     {

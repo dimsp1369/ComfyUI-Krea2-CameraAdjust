@@ -38,7 +38,7 @@ DEFAULT_PREVIEW_SIZE = 384
 PREVIEW_SEED = 424242
 
 REF3D_MAX_YAW_DEG = 85.0
-DEFAULT_PREVIEW_3D_DENOISE = 0.82
+DEFAULT_PREVIEW_3D_DENOISE = 0.70
 MIN_PREVIEW_3D_DENOISE = 0.35
 REF3D_GUIDANCE_SUFFIX = (
     "Keep the exact camera angle, framing, perspective, and subject placement from Image 1, "
@@ -385,7 +385,10 @@ def render_single_preview(
         filled_ref = fill_3dgs_holes(render_ref_image, draft_image=src)
     effective_prompt = str(prompt or "").strip()
     if use_3d_ref:
-        effective_prompt = (effective_prompt + " " + REF3D_GUIDANCE_SUFFIX).strip() if effective_prompt else REF3D_GUIDANCE_SUFFIX
+        low_p = effective_prompt.lower()
+        already_has_refs = ("image 1" in low_p) and ("image 2" in low_p)
+        if not already_has_refs:
+            effective_prompt = (effective_prompt + " " + REF3D_GUIDANCE_SUFFIX).strip() if effective_prompt else REF3D_GUIDANCE_SUFFIX
     pos, method = encode_reference_conditioning(
         clip, vae, src, effective_prompt, pinned_image=pinned_image, render_ref_image=filled_ref
     )

@@ -333,7 +333,7 @@ def test_render_ref_dual_conditioning_and_guards(pkg, ps, events):
             "method": "TextEncodeQwenImageEditPlus(3dref+draft)" if use_ref else "TextEncodeQwenImageEditPlus",
             "steps": 3,
             "used_3d_ref": use_ref,
-            "denoise": float(kw.get("preview_3d_denoise", 0.82)) if use_ref else 1.0,
+            "denoise": float(kw.get("preview_3d_denoise", 0.70)) if use_ref else 1.0,
         }
     pr_mod.render_single_preview = _fake_rsp
     try:
@@ -365,7 +365,7 @@ def test_render_ref_dual_conditioning_and_guards(pkg, ps, events):
         assert tuple(seen_render[-1]["render_ref_image"].shape) == (1, 64, 64, 4)
         ev_r1 = [p for n, p in events if n == "camera_adjust.preview_ready"][-1]
         assert ev_r1["used_3d_ref"] is True, ev_r1
-        assert abs(ev_r1["denoise"] - 0.82) < 1e-3, ev_r1
+        assert abs(ev_r1["denoise"] - 0.70) < 1e-3, ev_r1
 
         # Rear view >85 deg must drop render_ref_image
         events.clear()
@@ -626,6 +626,152 @@ def test_three_part_3dgs_upgrade(pkg, ps, events):
         asyncio.run(_run_pass2())
     finally:
         sharp_mod.predict_splat = orig_pred
+
+
+
+    # 4. 3DGS-faithful prompt (zero VLM angle guesswork), default denoise 0.70, no suffix duplication, Py<->JS parity
+    import json, subprocess
+    assert abs(pr_mod.DEFAULT_PREVIEW_3D_DENOISE - 0.70) < 1e-6, pr_mod.DEFAULT_PREVIEW_3D_DENOISE
+
+    profile_card = {
+        "subject": "cyberpunk woman",
+        "draft_orientation": "profile_facing_right",
+        "secondary_objects": "sleek black sports car",
+        "front_details": "glowing cyan eyes, smirk",
+        "rear_details": "short neon pink hair, jacket",
+        "side_details": "full side profile silhouette",
+        "top_details": "car hood from above",
+        "style_summary": "short neon-pink hair, black bodysuit with neon green piping, rainy night neon palette",
+    }
+    raw_sp = (
+        "wide cinematic 16:9 shot, sleek sports car in the foreground, megacity in the background, "
+        "woman with glowing cyan eyes and smirk, black bodysuit with neon green piping, rainy night neon."
+    )
+
+    p3d = nodes_mod.build_3dref_prompt(scene_prompt=raw_sp, scene_card=profile_card)
+    low3 = p3d.lower()
+    assert "image 1" in low3 and "image 2" in low3, p3d
+    assert "faithfully re-render and refine the exact 3d camera viewpoint" in low3, p3d
+    assert "neon green piping" in low3, p3d
+    for bad in ("front three-quarter", "rear three-quarter", "side profile", "direct rear", "eyes", "smirk", "16:9", "foreground"):
+        assert bad not in low3, f"Unexpected {bad!r} in 3DGS-faithful prompt: {p3d}"
+
+    # Fallback without style_summary sanitizes raw_sp
+    p3d_san = nodes_mod.build_3dref_prompt(scene_prompt=raw_sp, scene_card=None)
+    assert "neon green piping" in p3d_san.lower()
+    assert "eyes" not in p3d_san.lower() and "smirk" not in p3d_san.lower() and "foreground" not in p3d_san.lower()
+
+    # _effective_preview_prompt switches cleanly: 3DGS-faithful inside ±85° w/ render_ref_b64, VLM angle outside
+    st_eff = {
+        "pinned_image": None,
+        "scene_prompt": raw_sp,
+        "scene_card": profile_card,
+        "prompt_style": "Universal Edit (Preserve Scene)",
+        "draft_orientation": None,
+    }
+    ep_in = nodes_mod._effective_preview_prompt(st_eff, {"yaw": 30.0, "pitch": 5.0, "zoom": 0.0, "prompt": "", "render_ref_b64": rgba_b64})
+    assert ep_in == p3d, (ep_in, p3d)
+    ep_out = nodes_mod._effective_preview_prompt(st_eff, {"yaw": 120.0, "pitch": 5.0, "zoom": 0.0, "prompt": "", "render_ref_b64": rgba_b64})
+    assert "reverse-angle" in ep_out.lower() and ep_out != p3d, ep_out
+    ep_off = nodes_mod._effective_preview_prompt(st_eff, {"yaw": 30.0, "pitch": 5.0, "zoom": 0.0, "prompt": "", "render_ref_b64": ""})
+    assert ep_off != p3d and ("profile" in ep_off.lower() or "three-quarter" in ep_off.lower()), ep_off
+
+    # render_single_preview does NOT duplicate REF3D_GUIDANCE_SUFFIX when prompt already references Image 1 & Image 2
+    seen_qwen = []
+    class _FakeQwen2:
+        @staticmethod
+        def execute(clip, prompt, vae=None, image1=None, image2=None):
+            seen_qwen.append(prompt)
+            return ([[torch.zeros(1, 2, 2), {}]],)
+    qwen_mod2 = types.ModuleType("comfy_extras.nodes_qwen")
+    qwen_mod2.TextEncodeQwenImageEditPlus = _FakeQwen2
+    ce_mod2 = types.ModuleType("comfy_extras")
+    ce_mod2.nodes_qwen = qwen_mod2
+    prev_ce2 = sys.modules.get("comfy_extras")
+    prev_q2 = sys.modules.get("comfy_extras.nodes_qwen")
+    prev_n2 = sys.modules.get("nodes")
+    sys.modules["comfy_extras"] = ce_mod2
+    sys.modules["comfy_extras.nodes_qwen"] = qwen_mod2
+    cn2 = prev_n2 if prev_n2 is not None else types.ModuleType("nodes")
+    orig_ks2 = getattr(cn2, "common_ksampler", None)
+    cn2.common_ksampler = lambda m, s, st, c, sm, sc, p, n, l, denoise=1.0: (l,)
+    sys.modules["nodes"] = cn2
+    try:
+        pr_mod.render_single_preview(
+            model=object(), clip=object(), vae=_make_vae(five_d=False), negative=[[torch.zeros(1, 1), {}]],
+            draft_image=torch.full((1, 64, 64, 3), 0.1), prompt=p3d, preview_size=64, preview_steps=3,
+            render_ref_image=rgba,
+        )
+        assert seen_qwen[-1] == p3d, f"Suffix was duplicated! got={seen_qwen[-1]!r}"
+        pr_mod.render_single_preview(
+            model=object(), clip=object(), vae=_make_vae(five_d=False), negative=[[torch.zeros(1, 1), {}]],
+            draft_image=torch.full((1, 64, 64, 3), 0.1), prompt="Plain edit", preview_size=64, preview_steps=3,
+            render_ref_image=rgba,
+        )
+        assert pr_mod.REF3D_GUIDANCE_SUFFIX in seen_qwen[-1]
+    finally:
+        if orig_ks2 is None: delattr(cn2, "common_ksampler")
+        else: cn2.common_ksampler = orig_ks2
+        if prev_n2 is None: sys.modules.pop("nodes", None)
+        else: sys.modules["nodes"] = prev_n2
+        if prev_ce2 is None: sys.modules.pop("comfy_extras", None)
+        else: sys.modules["comfy_extras"] = prev_ce2
+        if prev_q2 is None: sys.modules.pop("comfy_extras.nodes_qwen", None)
+        else: sys.modules["comfy_extras.nodes_qwen"] = prev_q2
+
+    # Exact Python <-> JS parity on build_3dref_prompt vs build3dRefPrompt
+    cases_3d = [
+        (raw_sp, profile_card, "Universal Edit (Preserve Scene)"),
+        (raw_sp, None, "Universal Edit (Preserve Scene)"),
+        ("", profile_card, "Universal Edit (Preserve Scene)"),
+        ("", None, "Universal Edit (Preserve Scene)"),
+        (raw_sp, profile_card, "Camera Only (Short)"),
+    ]
+    js_code = (
+        "const fs = require('fs');\n"
+        "const src = fs.readFileSync('web/js/camera_adjust.js', 'utf8');\n"
+        "const s = src.indexOf('const YAW_EPS');\n"
+        "const e = src.indexOf('// WebGL Shader Sources');\n"
+        "const fn = new Function(src.slice(s, e) + '; return build3dRefPrompt;')();\n"
+        "const cases = " + json.dumps(cases_3d) + ";\n"
+        "console.log(JSON.stringify(cases.map(c => fn(c[0], c[1], c[2]))));\n"
+    )
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    proc = subprocess.run(["node", "-e", js_code], cwd=repo_root, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    js_out = json.loads(proc.stdout)
+    for c, jp in zip(cases_3d, js_out):
+        pp = nodes_mod.build_3dref_prompt(c[0], c[1], c[2])
+        assert pp == jp, f"Mismatch for {c}:\nPY: {pp}\nJS: {jp}"
+
+    # Verify Pass 2 output camera_prompt uses build_3dref_prompt when 3D Ref is active
+    async def _run_p2_prompt():
+        node = nodes_mod.InteractiveCameraAdjust()
+        draft = torch.full((1, 64, 64, 3), 0.15)
+        from aiohttp import web as _aio_web
+        from aiohttp.test_utils import TestClient as _TC, TestServer as _TS
+        fapp = _aio_web.Application()
+        for _r in ps.app.router.routes():
+            if _r.method == "POST":
+                fapp.router.add_post(_r.resource.canonical, _r.handler)
+        async with _TC(_TS(fapp)) as client:
+            rb = {}
+            def _w():
+                rb["res"] = node.execute(
+                    image=draft, pause_mode="Always Pause", depth_mode="Off (2.5D Only)",
+                    vlm_mode="Off", preview_3d_mode="2.5D Depth", scene_prompt=raw_sp, node_id="81",
+                )
+            t = threading.Thread(target=_w, daemon=True); t.start()
+            await asyncio.sleep(0.1)
+            await client.post("/camera_adjust/resume", json={
+                "node_id": "81", "horizontal": 30.0, "vertical": 5.0, "zoom": 0.0,
+                "use_3d_ref": True, "render_ref_b64": rgba_b64,
+            })
+            t.join(timeout=3.0)
+            out = rb["res"]
+            assert out[3] == p3d_san, out[3]
+            assert abs(out[5] - 0.70) < 1e-4, out[5]
+    asyncio.run(_run_p2_prompt())
 
     print("PASS: test_three_part_3dgs_upgrade")
 

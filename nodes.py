@@ -709,6 +709,42 @@ def scene_view_phrase(target_az: float, scene_card: Optional[Dict[str, Any]]) ->
     ), True
 
 
+REF3D_FAITHFUL_BASE_PROMPT = (
+    "Faithfully re-render and refine the exact 3D camera viewpoint, perspective, framing, "
+    "and placement of all subjects and objects shown in Image 1. Transfer the sharp details, "
+    "character identity, clothing, vehicle or object design, textures, lighting, colors, and "
+    "visual style from Image 2, and naturally reconstruct any soft or blurred background regions "
+    "to match Image 2 without altering the camera angle or rotating subjects away from Image 1."
+)
+
+
+def build_3dref_prompt(
+    scene_prompt: str = "",
+    scene_card: Optional[Dict[str, Any]] = None,
+    prompt_style: str = "Universal Edit (Preserve Scene)",
+) -> str:
+    """Build a 3DGS-faithful prompt locked to Image 1 (3DGS render) with details from Image 2 (draft).
+
+    Avoids VLM orientation-bucket angle guesses that could fight the exact 3DGS camera viewpoint.
+    """
+    style = _normalize_prompt_style(prompt_style)
+    if style == "short":
+        return REF3D_FAITHFUL_BASE_PROMPT
+    sp_original = (scene_prompt or "").strip()
+    has_style_summary = bool(_card_text(scene_card, "style_summary", ""))
+    details = (
+        sanitize_scene_prompt_for_rotation(sp_original, 90.0, scene_card=scene_card)
+        if (sp_original or has_style_summary)
+        else ""
+    )
+    if not details:
+        return REF3D_FAITHFUL_BASE_PROMPT
+    tail = details.rstrip()
+    if tail and tail[-1] not in ".!?":
+        tail += "."
+    return f"{REF3D_FAITHFUL_BASE_PROMPT} Style & environment details: {tail}"
+
+
 def build_camera_prompt(
     horizontal: float,
     vertical: float,
@@ -993,6 +1029,17 @@ def _effective_preview_prompt(state: Dict[str, Any], req: Dict[str, Any]) -> str
     prompt = req.get("prompt")
     if isinstance(prompt, str) and prompt.strip():
         return prompt.strip()
+    use_3d_ref = (
+        state.get("pinned_image") is None
+        and abs(float(req.get("yaw", 0.0))) <= prerender_utils.REF3D_MAX_YAW_DEG
+        and bool(req.get("render_ref_b64"))
+    )
+    if use_3d_ref:
+        return build_3dref_prompt(
+            scene_prompt=state.get("scene_prompt", ""),
+            scene_card=state.get("scene_card"),
+            prompt_style=state.get("prompt_style", "Universal Edit (Preserve Scene)"),
+        ).strip()
     orientation = req.get("draft_orientation")
     if orientation is None:
         orientation = state.get("draft_orientation")
@@ -1608,6 +1655,19 @@ class InteractiveCameraAdjust:
             or abs(pan_y) >= PAN_CHANGE_THRESHOLD_PCT
         )
 
+        use_3d_ref = bool(result.get("use_3d_ref", False))
+        render_ref_b64 = result.get("render_ref_b64")
+        preview_3d_denoise = prerender_utils.clamp_3d_denoise(
+            result.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)
+        )
+        pinned_active = state.get("pinned_image") is not None
+        swap_3d_ref = (
+            use_3d_ref
+            and not pinned_active
+            and abs(horizontal) <= prerender_utils.REF3D_MAX_YAW_DEG
+            and bool(render_ref_b64)
+        )
+
         if has_manual_override:
             camera_prompt = custom_prompt.strip()
         elif not changed:
@@ -1616,6 +1676,12 @@ class InteractiveCameraAdjust:
                 node_id,
             )
             return (image, image, depth_out, sp_clean, 1, 1.0)
+        elif swap_3d_ref:
+            camera_prompt = build_3dref_prompt(
+                scene_prompt=scene_prompt,
+                scene_card=state.get("scene_card"),
+                prompt_style=prompt_style,
+            )
         else:
             camera_prompt = build_camera_prompt(
                 horizontal=horizontal,
@@ -1630,19 +1696,6 @@ class InteractiveCameraAdjust:
                 pan_x=pan_x,
                 pan_y=pan_y,
             )
-
-        use_3d_ref = bool(result.get("use_3d_ref", False))
-        render_ref_b64 = result.get("render_ref_b64")
-        preview_3d_denoise = prerender_utils.clamp_3d_denoise(
-            result.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)
-        )
-        pinned_active = state.get("pinned_image") is not None
-        swap_3d_ref = (
-            use_3d_ref
-            and not pinned_active
-            and abs(horizontal) <= prerender_utils.REF3D_MAX_YAW_DEG
-            and bool(render_ref_b64)
-        )
 
         if swap_3d_ref:
             ref_rgba = _b64_to_rgba_tensor(render_ref_b64, target_h, target_w)
