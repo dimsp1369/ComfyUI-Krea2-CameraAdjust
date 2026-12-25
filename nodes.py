@@ -17,6 +17,7 @@ Flow:
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import logging
 import threading
@@ -213,6 +214,7 @@ def _register_routes() -> bool:
                 "prompt": data.get("prompt") if isinstance(data.get("prompt"), str) else "",
                 "custom_edited": bool(data.get("custom_edited", False)),
                 "draft_orientation": data.get("draft_orientation") if isinstance(data.get("draft_orientation"), str) else None,
+                "render_ref_b64": data.get("render_ref_b64") if isinstance(data.get("render_ref_b64"), str) else "",
             }
             with _state_lock:
                 state = _node_states.get(node_id)
@@ -231,7 +233,8 @@ def _register_routes() -> bool:
                     })
 
                 prompt = _effective_preview_prompt(state, req)
-                key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state)
+                ref_tag = _render_ref_tag(state, req)
+                key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state, ref_tag=ref_tag)
 
                 cached = state["preview_cache"].get(key)
                 if cached is not None:
@@ -734,15 +737,39 @@ def _to_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
-def _preview_cache_key(yaw: float, pitch: float, zoom: float, prompt: str, state: Optional[Dict[str, Any]] = None) -> Tuple:
+def _render_ref_tag(state: Optional[Dict[str, Any]], req: Optional[Dict[str, Any]]) -> str:
+    """Stable cache tag for an eligible 3DGS image2 reference (empty if pinned, rear, or absent)."""
+    if not state or not req:
+        return ""
+    if state.get("pinned_image") is not None:
+        return ""
+    if abs(float(req.get("yaw", 0.0))) > prerender_utils.REF3D_MAX_YAW_DEG:
+        return ""
+    b64 = req.get("render_ref_b64") or ""
+    if not isinstance(b64, str) or not b64.strip():
+        return ""
+    digest = hashlib.sha1(b64.encode("ascii", errors="ignore")).hexdigest()[:12]
+    return f"3d:{digest}"
+
+
+def _preview_cache_key(
+    yaw: float,
+    pitch: float,
+    zoom: float,
+    prompt: str,
+    state: Optional[Dict[str, Any]] = None,
+    ref_tag: str = "",
+) -> Tuple:
     """Quantize camera to 3-degree / 3-percent bins so tiny jitters reuse a cached preview.
 
-    The pin generation is part of the key: a preview rendered with a pinned image2 must not be
-    reused after pinning / unpinning.
+    The pin generation and 3DGS ref tag are part of the key so toggling Pin as Base or 3D Ref
+    never returns a stale preview from the wrong conditioning mode.
     """
     q = lambda x: float(round(float(x) / PREVIEW_CACHE_STEP) * PREVIEW_CACHE_STEP)
     pin_gen = int((state or {}).get("pin_generation", 0) or 0)
     pinned = (state or {}).get("pinned_image") is not None
+    if ref_tag:
+        return (q(yaw), q(pitch), q(zoom), (prompt or "").strip(), pin_gen if pinned else 0, pinned, ref_tag)
     return (q(yaw), q(pitch), q(zoom), (prompt or "").strip(), pin_gen if pinned else 0, pinned)
 
 
@@ -811,7 +838,8 @@ def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None
     node_id = state.get("node_id")
     request_id = req.get("request_id", "")
     prompt = _effective_preview_prompt(state, req)
-    key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state)
+    ref_tag = _render_ref_tag(state, req)
+    key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state, ref_tag=ref_tag)
 
     with _state_lock:
         cached = state["preview_cache"].get(key)
@@ -838,6 +866,20 @@ def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None
             state["rendering_request_id"] = request_id
         with _state_lock:
             pinned_image = state.get("pinned_image")
+        render_ref_image = None
+        if (
+            pinned_image is None
+            and abs(float(req.get("yaw", 0.0))) <= prerender_utils.REF3D_MAX_YAW_DEG
+            and req.get("render_ref_b64")
+        ):
+            target_h = int(state.get("height", 0) or 0)
+            target_w = int(state.get("width", 0) or 0)
+            if target_h <= 0 or target_w <= 0:
+                d_img = ctx.get("image")
+                if d_img is not None and hasattr(d_img, "shape") and d_img.ndim == 4:
+                    target_h, target_w = int(d_img.shape[1]), int(d_img.shape[2])
+            if target_h > 0 and target_w > 0:
+                render_ref_image = _b64_to_tensor(req["render_ref_b64"], target_h, target_w)
         try:
             out = prerender_utils.render_single_preview(
                 model=ctx.get("model"),
@@ -850,6 +892,7 @@ def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None
                 preview_steps=int(state.get("preview_steps", prerender_utils.DEFAULT_PREVIEW_STEPS)),
                 seed=prerender_utils.PREVIEW_SEED,
                 pinned_image=pinned_image,
+                render_ref_image=render_ref_image,
             )
         except BaseException as exc:  # noqa: BLE001
             with _state_lock:
@@ -895,6 +938,7 @@ def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None
             "image_b64": image_b64,
             "depth_b64": depth_b64,
             "pinned_reference": pinned_image is not None,
+            "used_3d_ref": bool(out.get("used_3d_ref", False)),
             "yaw": req["yaw"],
             "pitch": req["pitch"],
             "zoom": req["zoom"],

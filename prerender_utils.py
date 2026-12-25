@@ -37,6 +37,13 @@ DEFAULT_PREVIEW_STEPS = 3
 DEFAULT_PREVIEW_SIZE = 384
 PREVIEW_SEED = 424242
 
+REF3D_MAX_YAW_DEG = 85.0
+REF3D_GUIDANCE_SUFFIX = (
+    "Match the exact camera angle, framing, perspective, and subject placement shown in Image 2, "
+    "while preserving the exact subject identity, clothing, vehicle, details, and lighting from Image 1; "
+    "cleanly inpaint and seamlessly fill any black or missing background regions from Image 2."
+)
+
 
 def normalize_live_mode(mode: Any) -> str:
     s = str(mode or "").strip().lower()
@@ -89,11 +96,14 @@ def encode_reference_conditioning(
     image: torch.Tensor,
     prompt: str,
     pinned_image: Optional[torch.Tensor] = None,
+    render_ref_image: Optional[torch.Tensor] = None,
 ):
     """Encode prompt with the draft as reference, exactly like Pass 2's TextEncodeQwenImageEditPlus.
 
-    When pinned_image is given ("Pin as Base"), it is passed as image2 so the draft (image1)
-    keeps identity / style while the pinned preview anchors the new geometry.
+    Precedence for image2:
+      1. pinned_image ("Pin as Base"): keeps draft as image1, pinned preview as image2.
+      2. render_ref_image (3DGS viewport capture): keeps draft as image1, 3DGS render as image2.
+      3. Otherwise: draft only (image1).
     Falls back to plain CLIP text encoding plus reference_latents (the ReferenceLatent
     mechanism) if TextEncodeQwenImageEditPlus is unavailable.
     """
@@ -113,6 +123,20 @@ def encode_reference_conditioning(
                     raise
                 logger.warning(
                     "[CameraAdjust] Dual reference (image1+image2) failed (%s); using the draft only.", exc
+                )
+        elif render_ref_image is not None:
+            ref = render_ref_image[:1] if render_ref_image.ndim == 4 else render_ref_image.unsqueeze(0)
+            ref = ref[..., :3]
+            try:
+                out = TextEncodeQwenImageEditPlus.execute(clip, prompt, vae=vae, image1=image, image2=ref)
+                cond = _unwrap_node_output(out)
+                if cond is not None:
+                    return cond, "TextEncodeQwenImageEditPlus(image1+3dref)"
+            except Exception as exc:
+                if is_interrupt(exc):
+                    raise
+                logger.warning(
+                    "[CameraAdjust] 3DGS dual reference (image1+3dref) failed (%s); using the draft only.", exc
                 )
         out = TextEncodeQwenImageEditPlus.execute(clip, prompt, vae=vae, image1=image)
         cond = _unwrap_node_output(out)
@@ -210,6 +234,7 @@ def render_single_preview(
     preview_steps: int = DEFAULT_PREVIEW_STEPS,
     seed: int = PREVIEW_SEED,
     pinned_image: Optional[torch.Tensor] = None,
+    render_ref_image: Optional[torch.Tensor] = None,
 ) -> Dict[str, Any]:
     """Render ONE fast placeholder of the draft for the current camera / prompt.
 
@@ -232,7 +257,14 @@ def render_single_preview(
     if neg is None:
         neg = encode_empty_negative(clip)
 
-    pos, method = encode_reference_conditioning(clip, vae, src, str(prompt or ""), pinned_image=pinned_image)
+    use_3d_ref = pinned_image is None and render_ref_image is not None
+    effective_prompt = str(prompt or "").strip()
+    if use_3d_ref:
+        effective_prompt = (effective_prompt + " " + REF3D_GUIDANCE_SUFFIX).strip() if effective_prompt else REF3D_GUIDANCE_SUFFIX
+    pos, method = encode_reference_conditioning(
+        clip, vae, src, effective_prompt, pinned_image=pinned_image, render_ref_image=render_ref_image
+    )
+    used_3d_ref = use_3d_ref and ("3dref" in method)
     latent = _empty_latent(rw, rh)
     sampled = comfy_nodes.common_ksampler(
         model, int(seed), steps, 1.0, "euler", "simple", pos, neg, latent, denoise=1.0
@@ -255,4 +287,5 @@ def render_single_preview(
         "elapsed": elapsed,
         "method": method,
         "steps": steps,
+        "used_3d_ref": bool(used_3d_ref),
     }

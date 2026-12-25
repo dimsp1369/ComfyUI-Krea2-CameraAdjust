@@ -1193,23 +1193,26 @@ class GaussianSplatRenderer {
         this.extInst.drawArraysInstancedANGLE(gl.TRIANGLE_FAN, 0, 4, this.count);
     }
 
-    captureDataUrl(outW, outH, yawDeg, pitchDeg, zoomPct) {
+    captureDataUrl(outW, outH, yawDeg, pitchDeg, zoomPct, mime = "image/png", quality = 0.92) {
         if (!this.ready || !this.gl) return "";
         const prevW = this.canvas.width;
         const prevH = this.canvas.height;
         this.render(outW, outH, yawDeg, pitchDeg, zoomPct, true);
         let dataUrl = "";
         try {
-            // Composite onto opaque dark background since alpha stores transmittance
+            // Composite onto opaque pure black background since alpha stores transmittance
+            // and the Krea 2 guidance prompt explicitly asks to inpaint black/missing regions.
             const comp = document.createElement("canvas");
             comp.width = outW;
             comp.height = outH;
             const ctx = comp.getContext("2d");
             if (ctx) {
-                ctx.fillStyle = "#12141a";
+                ctx.fillStyle = "#000000";
                 ctx.fillRect(0, 0, outW, outH);
                 ctx.drawImage(this.canvas, 0, 0, outW, outH);
-                dataUrl = comp.toDataURL("image/png");
+                dataUrl = mime === "image/jpeg"
+                    ? comp.toDataURL("image/jpeg", quality)
+                    : comp.toDataURL("image/png");
             }
         } catch (err) {
             console.warn("[CameraAdjust/3DGS] captureDataUrl failed:", err);
@@ -1352,8 +1355,11 @@ function createCameraAdjustWidget(node) {
             }
             .ca-splat-canvas {
                 position: absolute;
-                inset: 0;
                 display: none;
+                background: #0b0d12;
+                border: 1px solid rgba(148, 163, 184, 0.35);
+                box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+                box-sizing: border-box;
             }
             .ca-splat-toggle {
                 border: 1px solid #38bdf8;
@@ -1628,6 +1634,7 @@ function createCameraAdjustWidget(node) {
             <button class="ca-chip render" type="button" data-role="render-preview" title="Render one fast placeholder for the current camera and prompt">Render Preview</button>
             <button class="ca-chip" type="button" data-role="auto-toggle" title="Auto: render a live preview after releasing the mouse or slider">Auto</button>
             <button class="ca-chip view" type="button" data-role="view-toggle" style="display:none">3D Draft</button>
+            <button class="ca-chip" type="button" data-role="ref3d-toggle" title="Send the captured 3DGS frame as image2 into Live Preview (auto-disabled past ±85° yaw)" style="display:none">3D Ref: On</button>
             <button class="ca-chip pin" type="button" data-role="pin-base" title="Pin the current live preview as the base: further previews use the draft (image1) + this view (image2)">Pin as Base</button>
         </div>
         <div class="ca-sliders">
@@ -1691,6 +1698,7 @@ function createCameraAdjustWidget(node) {
     const autoToggleBtn = q("auto-toggle");
     const viewToggleBtn = q("view-toggle");
     const pinBaseBtn = q("pin-base");
+    const ref3dToggleBtn = q("ref3d-toggle");
     const draftSelect = q("draft-orientation");
 
     const state = {
@@ -1744,6 +1752,7 @@ function createCameraAdjustWidget(node) {
         sharpDtype: "",
         sharpError: "",
         use3dgs: true,
+        use3dRef: true,
         splatFetchSeq: 0,
     };
 
@@ -1875,11 +1884,52 @@ function createCameraAdjustWidget(node) {
 
     initWebGL();
 
+    const REF3D_MAX_YAW_DEG = 85.0;
+
+    function computeFittedDraftRect(viewW, viewH, imgW, imgH) {
+        const aspect = Math.max(0.05, (imgW || 1) / Math.max(1, imgH || 1));
+        let w = Math.max(1, viewW);
+        let h = w / aspect;
+        if (h > viewH) {
+            h = Math.max(1, viewH);
+            w = h * aspect;
+        }
+        w = Math.max(64, Math.floor(w));
+        h = Math.max(64, Math.floor(h));
+        const left = Math.round((viewW - w) * 0.5);
+        const top = Math.round((viewH - h) * 0.5);
+        return { left, top, width: w, height: h };
+    }
+
+    function layoutAndRenderSplat() {
+        const rect = viewport.getBoundingClientRect();
+        const viewW = Math.max(120, rect.width);
+        const viewH = Math.max(120, rect.height);
+        const draftW = splatRenderer.srcW || state.imgW || 1;
+        const draftH = splatRenderer.srcH || state.imgH || 1;
+        const fit = computeFittedDraftRect(viewW, viewH, draftW, draftH);
+        splatCanvas.style.left = fit.left + "px";
+        splatCanvas.style.top = fit.top + "px";
+        splatCanvas.style.width = fit.width + "px";
+        splatCanvas.style.height = fit.height + "px";
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        splatRenderer.render(
+            Math.max(64, Math.round(fit.width * dpr)),
+            Math.max(64, Math.round(fit.height * dpr)),
+            state.yaw,
+            state.pitch,
+            state.zoom,
+            false
+        );
+    }
+
+    function want3dRefForYaw(yawDeg) {
+        return Boolean(usingSplatNow() && state.use3dRef && Math.abs(yawDeg) <= REF3D_MAX_YAW_DEG && !state.pinned);
+    }
+
     const splatRenderer = new GaussianSplatRenderer(splatCanvas, () => {
         if (usingSplatNow()) {
-            const rect = viewport.getBoundingClientRect();
-            const dpr = Math.min(window.devicePixelRatio || 1, 2);
-            splatRenderer.render(Math.max(120, rect.width * dpr), Math.max(120, rect.height * dpr), state.yaw, state.pitch, state.zoom, false);
+            layoutAndRenderSplat();
         }
     });
 
@@ -1921,6 +1971,17 @@ function createCameraAdjustWidget(node) {
             if (!state.splatReady) return;
             state.use3dgs = !state.use3dgs;
             refreshAll();
+        });
+    }
+
+    if (ref3dToggleBtn) {
+        ref3dToggleBtn.addEventListener("click", (e) => {
+            e.preventDefault();
+            state.use3dRef = !state.use3dRef;
+            updateLiveChrome();
+            if (state.waiting && state.canLivePreview && !isNeutralCamera(state.yaw, state.pitch, state.zoom)) {
+                if (state.autoLive) scheduleLivePreview();
+            }
         });
     }
 
@@ -2149,7 +2210,7 @@ function createCameraAdjustWidget(node) {
         splatCanvas.style.display = use3dgs ? "block" : "none";
         glCanvas.style.display = use3dgs ? "none" : "block";
         if (use3dgs) {
-            splatRenderer.render(vw, vh, state.yaw, state.pitch, state.zoom, false);
+            layoutAndRenderSplat();
         } else {
             renderFrame(vw, vh, false);
         }
@@ -2245,7 +2306,13 @@ function createCameraAdjustWidget(node) {
     }
 
     function liveMatchesCurrent() {
-        return Boolean(state.live) && sameCamera(state.live, currentCamera()) && state.live.prompt === promptBox.value;
+        if (!state.live || !sameCamera(state.live, currentCamera()) || state.live.prompt !== promptBox.value) {
+            return false;
+        }
+        if (state.live.want3dRef !== undefined) {
+            return Boolean(state.live.want3dRef) === want3dRefForYaw(state.yaw);
+        }
+        return true;
     }
 
     function updateLiveChrome() {
@@ -2267,6 +2334,24 @@ function createCameraAdjustWidget(node) {
             return;
         }
         renderPreviewBtn.disabled = state.submitting || !state.hasImage;
+        if (ref3dToggleBtn) {
+            const showRefBtn = Boolean(usingSplatNow());
+            ref3dToggleBtn.style.display = showRefBtn ? "" : "none";
+            if (showRefBtn) {
+                const rearAutoSkip = Math.abs(state.yaw) > REF3D_MAX_YAW_DEG;
+                if (rearAutoSkip) {
+                    ref3dToggleBtn.classList.remove("on");
+                    ref3dToggleBtn.textContent = "3D Ref: Off (>85°)";
+                    ref3dToggleBtn.title = "Auto-skipped past ±85° yaw so black disoccluded splat backs do not pull the camera back. Preference: " + (state.use3dRef ? "On" : "Off") + ".";
+                } else {
+                    ref3dToggleBtn.classList.toggle("on", state.use3dRef);
+                    ref3dToggleBtn.textContent = state.use3dRef ? "3D Ref: On" : "3D Ref: Off";
+                    ref3dToggleBtn.title = state.use3dRef
+                        ? "Sending captured 3DGS frame as image2 into Live Preview (draft stays image1). Auto-skips past ±85° yaw."
+                        : "3DGS reference disabled — Live Preview uses text + draft (image1) only.";
+                }
+            }
+        }
         autoToggleBtn.classList.toggle("on", state.autoLive);
         autoToggleBtn.textContent = state.autoLive ? "Auto: On" : "Auto: Off";
         autoToggleBtn.title = state.autoLive
@@ -2297,7 +2382,8 @@ function createCameraAdjustWidget(node) {
             livePill.classList.add("ready");
             const w = state.live.width || state.previewSize;
             const t = state.live.cached ? "Cached" : (Number(state.live.elapsed || 0).toFixed(1) + "s");
-            livePill.textContent = "Live Preview · " + w + "px · " + t;
+            const refTag = state.live.used3dRef ? " · 3D Ref" : "";
+            livePill.textContent = "Live Preview" + refTag + " · " + w + "px · " + t;
             livePill.style.display = "inline-flex";
         } else {
             livePill.style.display = "none";
@@ -2404,31 +2490,44 @@ function createCameraAdjustWidget(node) {
             updateLiveChrome();
             return;
         }
-        if (state.live && sameCamera(state.live, cam) && state.live.prompt === prompt) {
+        const want3dRef = want3dRefForYaw(cam.yaw);
+        if (state.live && sameCamera(state.live, cam) && state.live.prompt === prompt && Boolean(state.live.want3dRef) === want3dRef) {
             state.liveView = "live";
             state.liveRendering = false;
             updateLiveChrome();
             return;
         }
+        let renderRefB64 = "";
+        if (want3dRef) {
+            const refMax = 512;
+            const refW0 = splatRenderer.srcW || state.imgW || 512;
+            const refH0 = splatRenderer.srcH || state.imgH || 512;
+            const refScale = Math.min(1, refMax / Math.max(refW0, refH0, 1));
+            const rw = Math.max(64, Math.round(refW0 * refScale));
+            const rh = Math.max(64, Math.round(refH0 * refScale));
+            renderRefB64 = splatRenderer.captureDataUrl(rw, rh, cam.yaw, cam.pitch, cam.zoom, "image/jpeg", 0.92);
+        }
         const reqId = String(Date.now()) + "-" + String(++state.liveReqSeq);
-        state.liveActiveReq = { id: reqId, yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, prompt: prompt };
+        state.liveActiveReq = { id: reqId, yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, prompt: prompt, want3dRef: Boolean(want3dRef && renderRefB64) };
         state.liveRendering = true;
         state.liveError = "";
         updateLiveChrome();
         try {
+            const payload = {
+                node_id: String(node.id),
+                request_id: reqId,
+                yaw: cam.yaw,
+                pitch: cam.pitch,
+                zoom: cam.zoom,
+                prompt: prompt,
+                custom_edited: Boolean(state.promptManuallyEdited),
+                draft_orientation: effectiveDraftOrientation(),
+            };
+            if (renderRefB64) payload.render_ref_b64 = renderRefB64;
             const resp = await api.fetchApi("/camera_adjust/render_preview", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    node_id: String(node.id),
-                    request_id: reqId,
-                    yaw: cam.yaw,
-                    pitch: cam.pitch,
-                    zoom: cam.zoom,
-                    prompt: prompt,
-                    custom_edited: Boolean(state.promptManuallyEdited),
-                    draft_orientation: effectiveDraftOrientation(),
-                }),
+                body: JSON.stringify(payload),
             });
             const data = await resp.json().catch(() => ({}));
             if (!state.liveActiveReq || state.liveActiveReq.id !== reqId) return;
@@ -2499,6 +2598,8 @@ function createCameraAdjustWidget(node) {
             width: Number(data.width) || state.previewSize,
             height: Number(data.height) || 0,
             depthSrc: typeof data.depth_b64 === "string" ? data.depth_b64 : "",
+            used3dRef: Boolean(data.used_3d_ref),
+            want3dRef: Boolean(active.want3dRef),
         };
         state.liveError = "";
         state.liveView = "live";

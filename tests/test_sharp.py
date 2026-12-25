@@ -240,9 +240,147 @@ def test_routes_and_fallback(pkg, ps, events):
         sharp_mod.predict_splat = orig_predict
 
 
+
+
+def test_render_ref_dual_conditioning_and_guards(pkg, ps, events):
+    import base64, io
+    from PIL import Image
+    nodes_mod = sys.modules[f"{pkg.__name__}.nodes"]
+    pr_mod = sys.modules[f"{pkg.__name__}.prerender_utils"]
+
+    # Create a fake 1:1 PNG data URI
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (20, 120, 200)).save(buf, format="PNG")
+    ref_b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # 1. Test encode_reference_conditioning precedence & TextEncodeQwenImageEditPlus wiring
+    calls = []
+    class _FakeQwen:
+        @staticmethod
+        def execute(clip, prompt, vae=None, image1=None, image2=None):
+            calls.append({"prompt": prompt, "has_img1": image1 is not None, "has_img2": image2 is not None, "img2_shape": tuple(image2.shape) if image2 is not None else None})
+            return ([[torch.zeros(1, 2, 2), {}]],)
+
+    qwen_mod = types.ModuleType("comfy_extras.nodes_qwen")
+    qwen_mod.TextEncodeQwenImageEditPlus = _FakeQwen
+    ce_mod = types.ModuleType("comfy_extras")
+    ce_mod.nodes_qwen = qwen_mod
+    prev_ce = sys.modules.get("comfy_extras")
+    prev_q = sys.modules.get("comfy_extras.nodes_qwen")
+    sys.modules["comfy_extras"] = ce_mod
+    sys.modules["comfy_extras.nodes_qwen"] = qwen_mod
+
+    try:
+        draft = torch.zeros(1, 64, 64, 3)
+        ref = torch.ones(1, 64, 64, 3) * 0.5
+        pin = torch.ones(1, 64, 64, 3) * 0.9
+
+        # Dual ref with 3DGS render
+        _, method1 = pr_mod.encode_reference_conditioning(None, None, draft, "test", render_ref_image=ref)
+        assert method1 == "TextEncodeQwenImageEditPlus(image1+3dref)", method1
+        assert calls[-1]["has_img1"] and calls[-1]["has_img2"]
+
+        # Pin as Base wins over 3DGS render
+        _, method2 = pr_mod.encode_reference_conditioning(None, None, draft, "test", pinned_image=pin, render_ref_image=ref)
+        assert method2 == "TextEncodeQwenImageEditPlus(image1+image2)", method2
+
+        # No ref -> image1 only
+        _, method3 = pr_mod.encode_reference_conditioning(None, None, draft, "test")
+        assert method3 == "TextEncodeQwenImageEditPlus", method3
+        assert calls[-1]["has_img1"] and not calls[-1]["has_img2"]
+    finally:
+        if prev_ce is None: sys.modules.pop("comfy_extras", None)
+        else: sys.modules["comfy_extras"] = prev_ce
+        if prev_q is None: sys.modules.pop("comfy_extras.nodes_qwen", None)
+        else: sys.modules["comfy_extras.nodes_qwen"] = prev_q
+
+    # 2. Verify cache tag guards: <=85° eligible, >85° ignored, pinned ignored, distinct cache key
+    st_unpinned = {"pinned_image": None, "pin_generation": 0}
+    st_pinned = {"pinned_image": torch.zeros(1, 8, 8, 3), "pin_generation": 1}
+    tag_ok = nodes_mod._render_ref_tag(st_unpinned, {"yaw": 45.0, "render_ref_b64": ref_b64})
+    tag_edge = nodes_mod._render_ref_tag(st_unpinned, {"yaw": -85.0, "render_ref_b64": ref_b64})
+    tag_rear = nodes_mod._render_ref_tag(st_unpinned, {"yaw": 86.0, "render_ref_b64": ref_b64})
+    tag_pin = nodes_mod._render_ref_tag(st_pinned, {"yaw": 30.0, "render_ref_b64": ref_b64})
+    assert tag_ok.startswith("3d:") and tag_edge.startswith("3d:")
+    assert tag_rear == "", f"Rear yaw >85 should drop ref tag, got {tag_rear}"
+    assert tag_pin == "", f"Pinned state should drop 3DGS ref tag, got {tag_pin}"
+    k_no = nodes_mod._preview_cache_key(30.0, 0.0, 0.0, "p", st_unpinned)
+    k_yes = nodes_mod._preview_cache_key(30.0, 0.0, 0.0, "p", st_unpinned, ref_tag=tag_ok)
+    assert k_no != k_yes, "3D Ref cache key must differ from draft-only cache key"
+
+    # 3. Verify _process_preview_request passes decoded render_ref_image & prompt suffix and returns used_3d_ref
+    seen_render = []
+    orig_rsp = pr_mod.render_single_preview
+    def _fake_rsp(**kw):
+        seen_render.append(kw)
+        use_ref = kw.get("pinned_image") is None and kw.get("render_ref_image") is not None
+        return {
+            "image": torch.zeros(1, 64, 64, 3),
+            "width": 64,
+            "height": 64,
+            "elapsed": 0.12,
+            "method": "TextEncodeQwenImageEditPlus(image1+3dref)" if use_ref else "TextEncodeQwenImageEditPlus",
+            "steps": 3,
+            "used_3d_ref": use_ref,
+        }
+    pr_mod.render_single_preview = _fake_rsp
+    try:
+        state = {
+            "node_id": "99",
+            "width": 64,
+            "height": 64,
+            "preview_cache": {},
+            "preview_size": 384,
+            "preview_steps": 3,
+            "preview_depth_enabled": False,
+            "pinned_image": None,
+            "pin_generation": 0,
+            "draft_image": torch.zeros(1, 64, 64, 3),
+            "live_ctx": {"model": None, "clip": None, "vae": None, "negative": None, "image": torch.zeros(1, 64, 64, 3)},
+            "latest_preview": None,
+            "rendering_request_id": None,
+        }
+        events.clear()
+        nodes_mod._process_preview_request(state, {
+            "request_id": "r1",
+            "yaw": 35.0,
+            "pitch": 5.0,
+            "zoom": 0.0,
+            "prompt": "Orbit right",
+            "render_ref_b64": ref_b64,
+        })
+        assert seen_render[-1]["render_ref_image"] is not None
+        assert tuple(seen_render[-1]["render_ref_image"].shape) == (1, 64, 64, 3)
+        ev_r1 = [p for n, p in events if n == "camera_adjust.preview_ready"][-1]
+        assert ev_r1["used_3d_ref"] is True, ev_r1
+
+        # Rear view >85 deg must drop render_ref_image
+        events.clear()
+        nodes_mod._process_preview_request(state, {
+            "request_id": "r2",
+            "yaw": 120.0,
+            "pitch": 0.0,
+            "zoom": 0.0,
+            "prompt": "Orbit behind",
+            "render_ref_b64": ref_b64,
+        })
+        assert seen_render[-1]["render_ref_image"] is None
+        ev_r2 = [p for n, p in events if n == "camera_adjust.preview_ready"][-1]
+        assert ev_r2["used_3d_ref"] is False, ev_r2
+
+        # Verify render_single_preview itself appends REF3D_GUIDANCE_SUFFIX
+        assert "Image 2" in pr_mod.REF3D_GUIDANCE_SUFFIX and "Image 1" in pr_mod.REF3D_GUIDANCE_SUFFIX
+        assert "black or missing background" in pr_mod.REF3D_GUIDANCE_SUFFIX
+    finally:
+        pr_mod.render_single_preview = orig_rsp
+
+    print("PASS: test_render_ref_dual_conditioning_and_guards")
+
+
 if __name__ == "__main__":
     pkg, ps, events = _load_pack()
     sharp_utils = sys.modules[f"{pkg.__name__}.sharp_utils"]
     test_splat_packing_and_angular_pruning(sharp_utils)
     test_routes_and_fallback(pkg, ps, events)
+    test_render_ref_dual_conditioning_and_guards(pkg, ps, events)
     print("ALL SHARP UNIT TESTS PASSED!")
