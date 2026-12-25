@@ -141,7 +141,117 @@ function wordCount(text) {
     return m ? m.length : 0;
 }
 
-function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, scenePrompt = "") {
+// Scene-aware camera prompt (VLM scene card) -- mirror of nodes.py
+// ---------------------------------------------------------------------------
+const ORIENTATION_AZIMUTH = {
+    facing_camera: 0,
+    front_angled_right: -45,
+    front_angled_left: 45,
+    profile_facing_right: -90,
+    profile_facing_left: 90,
+    rear_angled_right: -135,
+    rear_angled_left: 135,
+    facing_away: 180,
+};
+const ORIENTATION_SHORT = {
+    facing_camera: "Front",
+    front_angled_right: "Front \u2192 R",
+    front_angled_left: "Front \u2192 L",
+    profile_facing_right: "Profile \u2192 R",
+    profile_facing_left: "Profile \u2192 L",
+    rear_angled_right: "Rear \u2192 R",
+    rear_angled_left: "Rear \u2192 L",
+    facing_away: "Rear",
+    relative: "Relative (No VLM)",
+};
+const SCENE_AWARE_MIN_YAW_DEG = 10.0;
+const TOP_DETAILS_MIN_PITCH_DEG = 25.0;
+const PREVIEW_ORBIT_MAX_DELTA_YAW = 65.0;
+const PREVIEW_ORBIT_MAX_DELTA_PITCH = 45.0;
+
+function wrap180(x) {
+    let y = (Number(x) + 180) % 360;
+    if (y < 0) y += 360;
+    return y - 180;
+}
+
+function normalizeOrientation(value) {
+    if (value === null || value === undefined) return null;
+    let s = String(value).trim().toLowerCase().replace(/-/g, "_").replace(/ /g, "_");
+    s = s.replace(/_+/g, "_").replace(/^_+|_+$/g, "");
+    if (s === "" || s === "relative" || s === "relative_(no_vlm)" || s === "none" || s === "no_vlm" || s === "off") return "relative";
+    if (Object.prototype.hasOwnProperty.call(ORIENTATION_AZIMUTH, s)) return s;
+    const aliases = {
+        front: "facing_camera",
+        front_view: "facing_camera",
+        facing_forward: "facing_camera",
+        front_right: "front_angled_right",
+        front_three_quarter_right: "front_angled_right",
+        front_left: "front_angled_left",
+        front_three_quarter_left: "front_angled_left",
+        side_facing_right: "profile_facing_right",
+        profile_right: "profile_facing_right",
+        side_facing_left: "profile_facing_left",
+        profile_left: "profile_facing_left",
+        rear_right: "rear_angled_right",
+        rear_three_quarter_right: "rear_angled_right",
+        rear_left: "rear_angled_left",
+        rear_three_quarter_left: "rear_angled_left",
+        rear: "facing_away",
+        back: "facing_away",
+        from_behind: "facing_away",
+    };
+    return Object.prototype.hasOwnProperty.call(aliases, s) ? aliases[s] : null;
+}
+
+function sceneCardOrientation(sceneCard, draftOrientation) {
+    const override = (draftOrientation !== null && draftOrientation !== undefined) ? normalizeOrientation(draftOrientation) : null;
+    if (override === "relative") return null;
+    if (override !== null) return override;
+    if (sceneCard && typeof sceneCard === "object") {
+        const o = normalizeOrientation(sceneCard.draft_orientation);
+        if (o !== null && o !== "relative") return o;
+    }
+    return null;
+}
+
+function cardText(sceneCard, key, fallback) {
+    if (sceneCard && typeof sceneCard === "object") {
+        const v = sceneCard[key];
+        if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return fallback;
+}
+
+function sceneViewPhrase(targetAz, sceneCard) {
+    const subject = cardText(sceneCard, "subject", "subject");
+    const front = cardText(sceneCard, "front_details", "its front");
+    const rear = cardText(sceneCard, "rear_details", "its back side");
+    const side = cardText(sceneCard, "side_details", "its side profile");
+    const a = Math.abs(targetAz);
+    if (a < 22.5) return { phrase: `straight-on front view of the ${subject}, showing ${front}`, isRear: false };
+    if (a < 67.5) {
+        const where = targetAz > 0 ? "right" : "left";
+        return { phrase: `front three-quarter view from the ${where} of the ${subject}, showing ${front} and ${side}`, isRear: false };
+    }
+    if (a < 112.5) {
+        const where = targetAz > 0 ? "right" : "left";
+        return { phrase: `full side profile view from the ${where} of the ${subject}, showing ${side}`, isRear: false };
+    }
+    if (a < 157.5) {
+        const where = targetAz > 0 ? "right" : "left";
+        return {
+            phrase: `rear three-quarter view from behind and to the ${where} of the ${subject}, showing ${rear}, with the front (${front}) facing away from the camera`,
+            isRear: true,
+        };
+    }
+    return {
+        phrase: `direct rear view from straight behind the ${subject}, showing ${rear}, with the front facing away from the camera`,
+        isRear: true,
+    };
+}
+
+function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, scenePrompt = "", sceneCard = null, draftOrientation = null) {
     const hc = Math.max(-180, Math.min(180, Number(h) || 0));
     const vc = Math.max(-60, Math.min(60, Number(v) || 0));
     const zc = Math.max(-50, Math.min(50, Number(z) || 0));
@@ -153,7 +263,18 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
 
     const clauses = [];
 
-    if (hAbs >= YAW_EPS) {
+    const orientation = sceneCardOrientation(sceneCard, draftOrientation);
+    const sceneAware = orientation !== null && hAbs >= SCENE_AWARE_MIN_YAW_DEG;
+    let isRearView = false;
+    if (sceneAware) {
+        const draftAz = ORIENTATION_AZIMUTH[orientation];
+        const targetAz = wrap180(draftAz + hc);
+        const view = sceneViewPhrase(targetAz, sceneCard);
+        isRearView = view.isRear;
+        clauses.push(view.phrase);
+    }
+
+    if (!sceneAware && hAbs >= YAW_EPS) {
         const side = hc > 0 ? "right" : "left";
         if (hAbs >= 155) {
             clauses.push("move the camera to the opposite side of the scene, looking back from behind the current viewpoint");
@@ -178,6 +299,11 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
             else if (vAbs >= 22) clauses.push("lower the camera to a low-angle viewpoint looking upward");
             else clauses.push("lower the camera to a slightly lower angle looking up");
         }
+    }
+
+    if (sceneAware && vc >= TOP_DETAILS_MIN_PITCH_DEG) {
+        const top = cardText(sceneCard, "top_details", "");
+        if (top) clauses.push(`showing ${top}`);
     }
 
     if (zAbs >= ZOOM_EPS) {
@@ -211,7 +337,12 @@ function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, sceneP
         const base = `${action}${anchorNote}`;
         merged = sp ? `${base}. Preserve: ${sp}` : base;
     } else {
-        const base = `${action}${anchorNote}. Keep the exact same subject, environment, lighting, colors, and visual style from the reference image.`;
+        let keep = "Keep the exact same subject, environment, lighting, colors, and visual style from the reference image.";
+        if (isRearView) {
+            const subject = cardText(sceneCard, "subject", "subject");
+            keep = `Keep the same ${subject}, environment, lighting, colors, and visual style as the reference image.`;
+        }
+        const base = `${action}${anchorNote}. ${keep}`;
         merged = sp ? `${base} Preserve these scene details: ${sp}` : base;
     }
     if (sp && wordCount(sp) > LONG_SCENE_PROMPT_WORDS) {
@@ -623,6 +754,23 @@ function createCameraAdjustWidget(node) {
                 flex-wrap: wrap;
             }
             .ca-live-controls.visible { display: flex; }
+            .ca-draft-select {
+                border: 1px solid #3b4254;
+                border-radius: 999px;
+                padding: 1px 6px;
+                font-size: 10px;
+                font-weight: 600;
+                background: #222631;
+                color: #c7d2fe;
+                max-width: 170px;
+                cursor: pointer;
+            }
+            .ca-draft-select.pending { color: #fbbf24; }
+            .ca-chip.pinned {
+                background: rgba(46, 204, 113, 0.22);
+                border-color: rgba(46, 204, 113, 0.7);
+                color: #86efac;
+            }
             .ca-chip {
                 border: 1px solid #303746;
                 border-radius: 999px;
@@ -784,6 +932,7 @@ function createCameraAdjustWidget(node) {
                 <span class="ca-badge" data-role="status">Idle</span>
                 <span class="ca-badge mode25d" data-role="depth-badge">2.5D</span>
                 <span class="ca-badge zone" data-role="zone-badge">Center</span>
+                <select class="ca-draft-select" data-role="draft-orientation" title="Draft orientation of the main subject (from the local VLM). Change it if the detected view is wrong." style="display:none"></select>
             </div>
             <span class="ca-hint">Drag to orbit · Scroll to zoom</span>
         </div>
@@ -799,6 +948,7 @@ function createCameraAdjustWidget(node) {
             <button class="ca-chip render" type="button" data-role="render-preview" title="Render one fast placeholder for the current camera and prompt">Render Preview</button>
             <button class="ca-chip" type="button" data-role="auto-toggle" title="Auto: render a live preview after releasing the mouse or slider">Auto</button>
             <button class="ca-chip view" type="button" data-role="view-toggle" style="display:none">3D Draft</button>
+            <button class="ca-chip pin" type="button" data-role="pin-base" title="Pin the current live preview as the base: further previews use the draft (image1) + this view (image2)">Pin as Base</button>
         </div>
         <div class="ca-sliders">
             <div class="ca-slider-row">
@@ -858,6 +1008,8 @@ function createCameraAdjustWidget(node) {
     const renderPreviewBtn = q("render-preview");
     const autoToggleBtn = q("auto-toggle");
     const viewToggleBtn = q("view-toggle");
+    const pinBaseBtn = q("pin-base");
+    const draftSelect = q("draft-orientation");
 
     const state = {
         waiting: false,
@@ -890,7 +1042,28 @@ function createCameraAdjustWidget(node) {
         liveReqSeq: 0,
         liveActiveReq: null,
         liveInteracting: false,
+        // VLM scene card + manual draft orientation
+        sceneCard: null,
+        vlmStatus: "off",
+        draftOrientation: null, // null = use scene card; "relative" = no VLM; or one of 8 labels
+        // Orbit from current live preview + Pin as Base
+        previewMesh: null, // latest live preview {yaw, pitch, zoom, hasDepth, aspectW, aspectH}
+        pinned: false,
+        pinnedMesh: null, // pinned live preview snapshot
+        compareDraft: false,
     };
+
+    if (draftSelect) {
+        const opts = [["relative", "Draft: Relative (No VLM)"]].concat(
+            Object.keys(ORIENTATION_AZIMUTH).map((k) => [k, "Draft: " + ORIENTATION_SHORT[k]])
+        );
+        for (const [val, label] of opts) {
+            const o = document.createElement("option");
+            o.value = val;
+            o.textContent = label;
+            draftSelect.appendChild(o);
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Initialize WebGL 1.0 renderer
@@ -900,6 +1073,10 @@ function createCameraAdjustWidget(node) {
     let indexCount = 0;
     let colorTex = null;
     let depthTex = null;
+    let previewColorTex = null;
+    let previewDepthTex = null;
+    let pinnedColorTex = null;
+    let pinnedDepthTex = null;
     let uniforms = {};
 
     function initWebGL() {
@@ -977,6 +1154,10 @@ function createCameraAdjustWidget(node) {
 
         colorTex = makeTex();
         depthTex = makeTex();
+        previewColorTex = makeTex();
+        previewDepthTex = makeTex();
+        pinnedColorTex = makeTex();
+        pinnedDepthTex = makeTex();
 
         uniforms = {
             u_mvp: gl.getUniformLocation(program, "u_mvp"),
@@ -1000,8 +1181,49 @@ function createCameraAdjustWidget(node) {
 
     initWebGL();
 
+    // Which mesh to draw: the original draft at absolute angles, or the latest / pinned live
+    // preview tilted by the RELATIVE camera change since that preview was rendered.
+    function chooseOrbitSource() {
+        const draft = { kind: "draft", color: colorTex, depth: depthTex, hasDepth: state.hasDepth, yaw: state.yaw, pitch: state.pitch, zoom: state.zoom, pivot: state.pivotDepth };
+        if (!state.waiting || !state.hasImage) return draft;
+        // Explicit "3D Draft" comparison view keeps the original draft mesh.
+        const showingLiveImage = state.live && state.liveView === "live" && !state.liveInteracting && liveMatchesCurrent();
+        if (state.pinned && state.pinnedMesh) {
+            const pm = state.pinnedMesh;
+            return {
+                kind: "pinned",
+                color: pinnedColorTex,
+                depth: pinnedDepthTex,
+                hasDepth: pm.hasDepth,
+                yaw: wrap180(state.yaw - pm.yaw),
+                pitch: Math.max(-60, Math.min(60, state.pitch - pm.pitch)),
+                zoom: Math.max(-50, Math.min(50, state.zoom - pm.zoom)),
+                pivot: pm.pivot,
+            };
+        }
+        if (state.previewMesh && !showingLiveImage && !state.compareDraft) {
+            const m = state.previewMesh;
+            const dYaw = wrap180(state.yaw - m.yaw);
+            const dPitch = state.pitch - m.pitch;
+            if (Math.abs(dYaw) <= PREVIEW_ORBIT_MAX_DELTA_YAW && Math.abs(dPitch) <= PREVIEW_ORBIT_MAX_DELTA_PITCH) {
+                return {
+                    kind: "preview",
+                    color: previewColorTex,
+                    depth: previewDepthTex,
+                    hasDepth: m.hasDepth,
+                    yaw: dYaw,
+                    pitch: Math.max(-60, Math.min(60, dPitch)),
+                    zoom: Math.max(-50, Math.min(50, state.zoom - m.zoom)),
+                    pivot: m.pivot,
+                };
+            }
+        }
+        return draft;
+    }
+
     function renderFrame(targetWidth, targetHeight, fillViewport = false) {
         if (!gl || !program) return;
+        const src = chooseOrbitSource();
 
         const w = Math.max(1, Math.floor(targetWidth));
         const h = Math.max(1, Math.floor(targetHeight));
@@ -1028,19 +1250,19 @@ function createCameraAdjustWidget(node) {
         const pad = fillViewport ? 1.0 : 1.04;
         const baseDist = Math.max(distV, distH) * pad;
 
-        const zoomScale = state.zoom >= 0
-            ? 1.0 + state.zoom / 50.0
-            : 1.0 / (1.0 - state.zoom / 50.0);
+        const zoomScale = src.zoom >= 0
+            ? 1.0 + src.zoom / 50.0
+            : 1.0 / (1.0 - src.zoom / 50.0);
         const dist = baseDist / zoomScale;
 
         // Prevent edge-on "paper sliver" at ±90° while keeping the clean side flip past 90°
-        const absYaw = Math.abs(state.yaw);
-        const yawSign = state.yaw < 0 ? -1 : (state.yaw > 0 ? 1 : 0);
+        const absYaw = Math.abs(src.yaw);
+        const yawSign = src.yaw < 0 ? -1 : (src.yaw > 0 ? 1 : 0);
         const visualYaw = absYaw <= 90
             ? yawSign * (absYaw / 90.0) * 62.0
             : yawSign * (118.0 + ((absYaw - 90.0) / 90.0) * 62.0);
         const yawRad = (visualYaw * Math.PI) / 180.0;
-        const pitchRad = (state.pitch * Math.PI) / 180.0;
+        const pitchRad = (src.pitch * Math.PI) / 180.0;
 
         const proj = mat4Perspective(fovRad, viewAspect, 0.05, 50.0);
         // Right-handed orbit: +yaw orbits camera to right (rotY(-yaw)), +pitch tilts up to high angle (rotX(+pitch))
@@ -1049,18 +1271,18 @@ function createCameraAdjustWidget(node) {
         const mvp = mat4Multiply(proj, mat4Multiply(view, rot));
 
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, colorTex);
+        gl.bindTexture(gl.TEXTURE_2D, src.color);
         gl.uniform1i(uniforms.u_colorTex, 0);
 
         gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, depthTex);
+        gl.bindTexture(gl.TEXTURE_2D, src.depth);
         gl.uniform1i(uniforms.u_depthTex, 1);
 
         gl.uniformMatrix4fv(uniforms.u_mvp, false, mvp);
         gl.uniform1f(uniforms.u_hasImage, state.hasImage ? 1.0 : 0.0);
-        gl.uniform1f(uniforms.u_hasDepth, state.hasDepth ? 1.0 : 0.0);
-        gl.uniform1f(uniforms.u_depthStrength, state.hasDepth ? state.depthStrength * 1.15 : 0.0);
-        gl.uniform1f(uniforms.u_pivotDepth, state.pivotDepth);
+        gl.uniform1f(uniforms.u_hasDepth, src.hasDepth ? 1.0 : 0.0);
+        gl.uniform1f(uniforms.u_depthStrength, src.hasDepth ? state.depthStrength * 1.15 : 0.0);
+        gl.uniform1f(uniforms.u_pivotDepth, src.pivot);
         gl.uniform1f(uniforms.u_planeW, planeW);
         gl.uniform1f(uniforms.u_planeH, planeH);
         gl.uniform2f(uniforms.u_anchor, state.anchorX, state.anchorY);
@@ -1118,7 +1340,8 @@ function createCameraAdjustWidget(node) {
         const scenePrompt = getScenePromptFromNode(node, state.scenePrompt);
         if (!state.promptManuallyEdited) {
             const promptText = buildCameraPromptPreview(
-                state.yaw, state.pitch, state.zoom, state.anchorX, state.anchorY, style, scenePrompt
+                state.yaw, state.pitch, state.zoom, state.anchorX, state.anchorY, style, scenePrompt,
+                state.sceneCard, state.draftOrientation
             );
             promptBox.value = promptText;
         }
@@ -1196,6 +1419,7 @@ function createCameraAdjustWidget(node) {
     // -----------------------------------------------------------------------
     let liveDebounceTimer = null;
     let livePollTimer = null;
+    let previewMeshSeq = 0;
 
     function currentCamera() {
         return { yaw: state.yaw, pitch: state.pitch, zoom: state.zoom };
@@ -1220,8 +1444,18 @@ function createCameraAdjustWidget(node) {
     }
 
     function updateLiveChrome() {
+        updateDraftSelect();
         const avail = state.canLivePreview && state.waiting;
         liveControls.classList.toggle("visible", avail);
+        if (pinBaseBtn) {
+            const canPin = Boolean(state.live) || state.pinned;
+            pinBaseBtn.disabled = state.submitting || !canPin;
+            pinBaseBtn.classList.toggle("pinned", state.pinned);
+            pinBaseBtn.textContent = state.pinned ? "Pinned ✓" : "Pin as Base";
+            pinBaseBtn.title = state.pinned
+                ? "This live preview is pinned as image2 for further previews. Click to unpin."
+                : "Pin the current live preview as the base: further previews use the draft (image1) + this view (image2)";
+        }
         if (!avail) {
             liveImg.style.display = "none";
             livePill.style.display = "none";
@@ -1265,10 +1499,34 @@ function createCameraAdjustWidget(node) {
         }
     }
 
+    function effectiveDraftOrientation() {
+        if (state.draftOrientation !== null && state.draftOrientation !== undefined) return state.draftOrientation;
+        if (state.sceneCard && state.sceneCard.draft_orientation) return state.sceneCard.draft_orientation;
+        return "relative";
+    }
+
+    function updateDraftSelect() {
+        if (!draftSelect) return;
+        draftSelect.style.display = state.waiting ? "" : "none";
+        const eff = effectiveDraftOrientation();
+        if (draftSelect.value !== eff) draftSelect.value = eff;
+        const pending = state.vlmStatus === "pending" && state.draftOrientation === null;
+        draftSelect.classList.toggle("pending", pending);
+        if (pending && eff === "relative") {
+            draftSelect.options[0].textContent = "Draft: analyzing…";
+        } else {
+            draftSelect.options[0].textContent = "Draft: Relative (No VLM)";
+        }
+    }
+
     function resetLivePreview() {
         cancelLiveDebounce();
         stopLivePolling();
         state.live = null;
+        state.previewMesh = null;
+        state.pinned = false;
+        state.pinnedMesh = null;
+        state.compareDraft = false;
         state.liveView = "draft";
         state.liveRendering = false;
         state.liveError = "";
@@ -1282,6 +1540,7 @@ function createCameraAdjustWidget(node) {
         if (!state.canLivePreview) return;
         cancelLiveDebounce();
         state.liveInteracting = true;
+        state.compareDraft = false;
         state.liveActiveReq = null; // any in-flight response becomes stale
         state.liveRendering = false;
         stopLivePolling();
@@ -1363,6 +1622,7 @@ function createCameraAdjustWidget(node) {
                     zoom: cam.zoom,
                     prompt: prompt,
                     custom_edited: Boolean(state.promptManuallyEdited),
+                    draft_orientation: effectiveDraftOrientation(),
                 }),
             });
             const data = await resp.json().catch(() => ({}));
@@ -1433,10 +1693,117 @@ function createCameraAdjustWidget(node) {
             cached: Boolean(data.cached),
             width: Number(data.width) || state.previewSize,
             height: Number(data.height) || 0,
+            depthSrc: typeof data.depth_b64 === "string" ? data.depth_b64 : "",
         };
         state.liveError = "";
         state.liveView = "live";
+        state.compareDraft = false;
         updateLiveChrome();
+        preparePreviewMesh(state.live);
+    }
+
+    // Upload the live preview (+ its depth) so the next drag orbits THIS view instead of the draft.
+    async function preparePreviewMesh(live) {
+        const seq = ++previewMeshSeq;
+        try {
+            const img = await loadImageFromUri(live.src);
+            let dImg = null;
+            if (live.depthSrc) {
+                try {
+                    dImg = await loadImageFromUri(live.depthSrc);
+                } catch {
+                    dImg = null;
+                }
+            }
+            if (seq !== previewMeshSeq || state.live !== live || !state.waiting) return;
+            uploadTexture(previewColorTex, img);
+            if (dImg) uploadTexture(previewDepthTex, dImg);
+            state.previewMesh = {
+                yaw: live.yaw,
+                pitch: live.pitch,
+                zoom: live.zoom,
+                hasDepth: Boolean(dImg),
+                pivot: dImg ? samplePivotDepth(dImg, state.anchorX, state.anchorY) : 0.5,
+                src: live.src,
+                depthSrc: live.depthSrc || "",
+            };
+            if (state.liveInteracting) refreshAll();
+        } catch (err) {
+            console.warn("[CameraAdjust] Failed to prepare preview mesh:", err);
+        }
+    }
+
+    async function setPinned(pin) {
+        if (!state.waiting) return;
+        if (pin && !state.previewMesh && !state.live) return;
+        try {
+            const resp = await api.fetchApi("/camera_adjust/pin_preview", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ node_id: String(node.id), pin: Boolean(pin) }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!pin) {
+                state.pinned = false;
+                state.pinnedMesh = null;
+                updateLiveChrome();
+                refreshAll();
+                return;
+            }
+            if (!resp.ok || !data.pinned) {
+                console.warn("[CameraAdjust] pin_preview failed:", data);
+                return;
+            }
+            let m = state.previewMesh;
+            if (!m && state.live) {
+                // Depth/texture upload still in flight: build the pinned snapshot from the live preview.
+                let hasDepth = false;
+                let pivot = 0.5;
+                try {
+                    const img = await loadImageFromUri(state.live.src);
+                    uploadTexture(previewColorTex, img);
+                    if (state.live.depthSrc) {
+                        const dImg = await loadImageFromUri(state.live.depthSrc);
+                        uploadTexture(previewDepthTex, dImg);
+                        hasDepth = true;
+                        pivot = samplePivotDepth(dImg, state.anchorX, state.anchorY);
+                    }
+                } catch (err) {
+                    console.warn("[CameraAdjust] Failed to load live preview for pinning:", err);
+                }
+                m = {
+                    yaw: state.live.yaw, pitch: state.live.pitch, zoom: state.live.zoom,
+                    hasDepth: hasDepth, pivot: pivot, src: state.live.src, depthSrc: state.live.depthSrc || "",
+                };
+                state.previewMesh = m;
+            }
+            if (m) {
+                // Copy the preview textures into the pinned texture slots.
+                try {
+                    const img = await loadImageFromUri(m.src);
+                    uploadTexture(pinnedColorTex, img);
+                    if (m.depthSrc) {
+                        const dImg = await loadImageFromUri(m.depthSrc);
+                        uploadTexture(pinnedDepthTex, dImg);
+                    }
+                } catch (err) {
+                    console.warn("[CameraAdjust] Failed to copy pinned preview:", err);
+                }
+                state.pinnedMesh = Object.assign({}, m);
+                state.pinned = true;
+            }
+            updateLiveChrome();
+            refreshAll();
+        } catch (err) {
+            console.warn("[CameraAdjust] pin_preview request failed:", err);
+        }
+    }
+
+    function applySceneCard(data) {
+        if (!data) return;
+        state.sceneCard = data.scene_card && typeof data.scene_card === "object" ? data.scene_card : null;
+        state.vlmStatus = typeof data.vlm_status === "string" ? data.vlm_status : (state.sceneCard ? "ready" : "unavailable");
+        refreshAll();
     }
 
     async function applyWaitingPayload(data) {
@@ -1453,6 +1820,9 @@ function createCameraAdjustWidget(node) {
         state.zoom = typeof data.zoom === "number" ? data.zoom : 0;
 
         resetLivePreview();
+        state.sceneCard = data.scene_card && typeof data.scene_card === "object" ? data.scene_card : null;
+        state.vlmStatus = typeof data.vlm_status === "string" ? data.vlm_status : "off";
+        state.draftOrientation = null;
         state.canLivePreview = Boolean(data.can_live_preview);
         state.liveMode = typeof data.live_preview_mode === "string" ? data.live_preview_mode : "Auto on Release";
         state.autoLive = state.liveMode === "Auto on Release";
@@ -1533,6 +1903,7 @@ function createCameraAdjustWidget(node) {
                     preview_b64: previewB64,
                     custom_prompt: promptBox.value,
                     custom_prompt_edited: Boolean(state.promptManuallyEdited),
+                    draft_orientation: effectiveDraftOrientation(),
                 }),
             });
             if (!resp.ok) {
@@ -1608,18 +1979,20 @@ function createCameraAdjustWidget(node) {
 
     playBtn.addEventListener("click", () => submitDecision(false));
     skipBtn.addEventListener("click", () => submitDecision(true));
-    resetBtn.addEventListener("click", () => {
+    function resetCameraToDraft() {
         state.yaw = 0;
         state.pitch = 0;
         state.zoom = 0;
         state.promptManuallyEdited = false;
-        cancelLiveDebounce();
-        state.liveActiveReq = null;
-        state.liveRendering = false;
-        state.liveView = "draft";
-        state.liveInteracting = false;
-        stopLivePolling();
+        const wasPinned = state.pinned;
+        resetLivePreview();
+        state.live = null;
+        if (wasPinned && state.waiting) setPinned(false);
         refreshAll();
+    }
+
+    resetBtn.addEventListener("click", () => {
+        resetCameraToDraft();
     });
 
     renderPreviewBtn.addEventListener("click", () => {
@@ -1634,8 +2007,33 @@ function createCameraAdjustWidget(node) {
     viewToggleBtn.addEventListener("click", () => {
         if (!liveMatchesCurrent()) return;
         state.liveView = state.liveView === "live" ? "draft" : "live";
+        state.compareDraft = state.liveView !== "live";
         updateLiveChrome();
+        refreshAll();
     });
+
+    if (pinBaseBtn) {
+        pinBaseBtn.addEventListener("click", () => {
+            if (state.pinned) setPinned(false);
+            else setPinned(true);
+        });
+    }
+
+    if (draftSelect) {
+        draftSelect.addEventListener("change", () => {
+            state.draftOrientation = normalizeOrientation(draftSelect.value) || "relative";
+            state.promptManuallyEdited = false;
+            refreshAll();
+            if (state.canLivePreview && state.waiting) {
+                state.liveActiveReq = null;
+                state.liveRendering = false;
+                stopLivePolling();
+                if (state.liveView === "live") state.liveView = "draft";
+                if (state.autoLive) scheduleLivePreview();
+                else updateLiveChrome();
+            }
+        });
+    }
 
     // Mouse drag to orbit Yaw/Pitch
     let dragging = false;
@@ -1689,17 +2087,7 @@ function createCameraAdjustWidget(node) {
 
     // Double-click resets orbit
     viewport.addEventListener("dblclick", () => {
-        state.yaw = 0;
-        state.pitch = 0;
-        state.zoom = 0;
-        state.promptManuallyEdited = false;
-        cancelLiveDebounce();
-        state.liveActiveReq = null;
-        state.liveRendering = false;
-        state.liveView = "draft";
-        state.liveInteracting = false;
-        stopLivePolling();
-        refreshAll();
+        resetCameraToDraft();
     });
 
     // Resize observer keeps WebGL crisp when user resizes the node
@@ -1728,6 +2116,7 @@ function createCameraAdjustWidget(node) {
         refreshAll,
         handlePreviewReady,
         handlePreviewStatus,
+        applySceneCard,
         dispose() {
             cancelLiveDebounce();
             stopLivePolling();
@@ -1767,6 +2156,15 @@ app.registerExtension({
             const ctrl = findControllerByNodeId(data.node_id);
             if (ctrl) {
                 ctrl.applyWaitingPayload(data);
+            }
+        });
+
+        api.addEventListener("camera_adjust.scene_card", (event) => {
+            const data = event.detail;
+            if (!data || data.node_id === undefined) return;
+            const ctrl = findControllerByNodeId(data.node_id);
+            if (ctrl && ctrl.applySceneCard) {
+                ctrl.applySceneCard(data);
             }
         });
 

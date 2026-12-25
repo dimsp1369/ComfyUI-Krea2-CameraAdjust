@@ -461,7 +461,7 @@ def test_workflow():
     check("workflow wires model/clip/vae into InteractiveCameraAdjust",
           all(inputs.get(k) is not None for k in ("model", "clip", "vae")), inputs)
     check("workflow widgets: Auto on Release, 3 steps, 384px",
-          cam["widgets_values"] == ["Always Pause", "Auto (Depth Anything V2 Small)", "Universal Edit (Preserve Scene)", "Auto on Release", 3, 384],
+          cam["widgets_values"][:6] == ["Always Pause", "Auto (Depth Anything V2 Small)", "Universal Edit (Preserve Scene)", "Auto on Release", 3, 384],
           cam["widgets_values"])
     clip = next(n for n in wf["nodes"] if n["type"] == "CLIPLoader")
     check("CLIPLoader type is krea2", clip["widgets_values"][1] == "krea2", clip["widgets_values"])

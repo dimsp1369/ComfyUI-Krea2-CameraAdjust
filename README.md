@@ -89,3 +89,9 @@ Widget controls: **Render Preview** renders the current camera on demand, **Auto
 Pass 2 prompts drop conflicting framing phrases from `scene_prompt` (for example `slightly low angle`, `close-up`, `wide shot`). If the cleaned scene prompt is longer than 80 words, a short `Final camera instruction:` sentence is appended at the end.
 
 The baseline before this experiment is tagged `v1.2-base`. The earlier multi-view experiment lives on `exp/option2-3d-prerender`.
+
+## Option 3 upgrade: VLM draft analysis + orbit from live preview + Pin as Base
+
+- **`vlm_mode`** (`Auto (Fastest Local QwenVL)` / `Prefer 9B (Higher Accuracy)` / `Off`): right after the pause opens, a local Qwen3.5 GGUF + mmproj model (via `llama-cpp-python` MTMD chat handlers, discovered under `models/LLM/GGUF`) looks at the draft once and returns a scene card (subject, draft orientation, front/rear/side/top details). The VLM is unloaded immediately afterwards. Camera prompts then describe the resulting view of the subject (e.g. *"Rear three-quarter view from behind and to the left of the vintage red sports car, showing ..."*) instead of a blind relative orbit. The widget shows a `Draft: ...` dropdown to correct the detected orientation or switch to `Relative (No VLM)`.
+- **Orbit from the current live preview:** each live preview gets its own depth map (`depth_b64`). When you drag again, the 3D mesh is built from that preview and tilted by the relative change (within ±65° yaw / ±45° pitch), so a rear view stays a rear view instead of snapping back to the draft.
+- **`Pin as Base`:** pins the current live preview. Later live previews are conditioned on `image1` = Pass 1 draft (identity/style) and `image2` = pinned preview (new geometry), and the mesh orbits from the pinned view at any distance. `Reset` clears the preview and the pin.

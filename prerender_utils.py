@@ -83,15 +83,37 @@ def _unwrap_node_output(out: Any) -> Any:
     return out
 
 
-def encode_reference_conditioning(clip, vae, image: torch.Tensor, prompt: str):
+def encode_reference_conditioning(
+    clip,
+    vae,
+    image: torch.Tensor,
+    prompt: str,
+    pinned_image: Optional[torch.Tensor] = None,
+):
     """Encode prompt with the draft as reference, exactly like Pass 2's TextEncodeQwenImageEditPlus.
 
+    When pinned_image is given ("Pin as Base"), it is passed as image2 so the draft (image1)
+    keeps identity / style while the pinned preview anchors the new geometry.
     Falls back to plain CLIP text encoding plus reference_latents (the ReferenceLatent
     mechanism) if TextEncodeQwenImageEditPlus is unavailable.
     """
     try:
         from comfy_extras.nodes_qwen import TextEncodeQwenImageEditPlus  # type: ignore
 
+        if pinned_image is not None:
+            pin = pinned_image[:1] if pinned_image.ndim == 4 else pinned_image.unsqueeze(0)
+            pin = pin[..., :3]
+            try:
+                out = TextEncodeQwenImageEditPlus.execute(clip, prompt, vae=vae, image1=image, image2=pin)
+                cond = _unwrap_node_output(out)
+                if cond is not None:
+                    return cond, "TextEncodeQwenImageEditPlus(image1+image2)"
+            except Exception as exc:
+                if is_interrupt(exc):
+                    raise
+                logger.warning(
+                    "[CameraAdjust] Dual reference (image1+image2) failed (%s); using the draft only.", exc
+                )
         out = TextEncodeQwenImageEditPlus.execute(clip, prompt, vae=vae, image1=image)
         cond = _unwrap_node_output(out)
         if cond is not None:
@@ -187,6 +209,7 @@ def render_single_preview(
     preview_size: int = DEFAULT_PREVIEW_SIZE,
     preview_steps: int = DEFAULT_PREVIEW_STEPS,
     seed: int = PREVIEW_SEED,
+    pinned_image: Optional[torch.Tensor] = None,
 ) -> Dict[str, Any]:
     """Render ONE fast placeholder of the draft for the current camera / prompt.
 
@@ -209,7 +232,7 @@ def render_single_preview(
     if neg is None:
         neg = encode_empty_negative(clip)
 
-    pos, method = encode_reference_conditioning(clip, vae, src, str(prompt or ""))
+    pos, method = encode_reference_conditioning(clip, vae, src, str(prompt or ""), pinned_image=pinned_image)
     latent = _empty_latent(rw, rh)
     sampled = comfy_nodes.common_ksampler(
         model, int(seed), steps, 1.0, "euler", "simple", pos, neg, latent, denoise=1.0

@@ -579,7 +579,8 @@
         "Universal Edit (Preserve Scene)",
         "Auto on Release",
         3,
-        384
+        384,
+        "Auto (Fastest Local QwenVL)"
       ]
     },
     {
