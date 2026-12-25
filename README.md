@@ -118,6 +118,7 @@ All models load lazily on first use and release GPU VRAM immediately after runni
 ## Example Workflows
 
 - `examples/krea2_camera_adjust_3dgs_workflow.json` — recommended **3DGS SHARP** workflow wiring `image -> image1 & VAEEncode`, `preview_image -> image2`, and `denoise -> KSampler.denoise`.
+- `examples/krea2_camera_adjust_3dgs_depth_lora_workflow.json` — **3DGS Rotated Depth Control LoRA** workflow wiring the hole-filled rotated inverse-depth `depth_map` output (slot 2, near=white / far=black, exported whenever 3DGS moves regardless of `3D Ref`) into `Krea2ControlLoRALoader` + `Krea2ControlImageEncode` + `Krea2ControlApply` at `denoise = 1.0` (toggle `3D Ref: Off` so `image` slot 0 sends the crisp Pass 1 draft as `Image 1`).
 - `examples/krea2_camera_adjust_workflow.json` — updated workflow with the same 3DGS wiring and notes.
 
 *(Swap the model/CLIP/VAE filenames in the loader nodes to match your local ComfyUI models.)*

@@ -96,6 +96,51 @@ def _separable_blur_nchw(x: torch.Tensor, sigma: float) -> torch.Tensor:
     return out
 
 
+def decode_3dgs_depth_b64(b64_str: Optional[str], target_h: int, target_w: int) -> Optional[torch.Tensor]:
+    """Decode a transparent RGBA 3DGS inverse-depth PNG into a hole-filled [1, H, W, 3] float32 IMAGE.
+
+    Convention matches DepthAnythingV2 / Krea2ControlImageEncode: near = 1.0 (white), far = 0.0 (black).
+    Disoccluded alpha=0 voids are filled smoothly via fill_3dgs_holes() before [p1, p99] normalization.
+    Returns None cleanly on empty or invalid input.
+    """
+    if not b64_str or not isinstance(b64_str, str):
+        return None
+    try:
+        import base64
+        import io
+        import numpy as np
+        from PIL import Image as PILImage
+
+        encoded = b64_str.split(",", 1)[1] if "," in b64_str else b64_str
+        if not encoded.strip():
+            return None
+        raw = base64.b64decode(encoded)
+        pil_img = PILImage.open(io.BytesIO(raw)).convert("RGBA")
+        arr = np.asarray(pil_img, dtype=np.float32) / 255.0
+        rgba = torch.from_numpy(arr).unsqueeze(0).contiguous()  # (1, H, W, 4)
+        # Hole-fill purely from adjacent valid depth pixels (no draft_image fallback)
+        filled_rgb = fill_3dgs_holes(rgba, draft_image=None)  # (1, H, W, 3)
+        gray = filled_rgb.mean(dim=-1, keepdim=True)  # (1, H, W, 1)
+        th = max(1, int(target_h))
+        tw = max(1, int(target_w))
+        if int(gray.shape[1]) != th or int(gray.shape[2]) != tw:
+            gray_nchw = gray.movedim(-1, 1)
+            gray_nchw = F.interpolate(gray_nchw, size=(th, tw), mode="bilinear", align_corners=False)
+            gray = gray_nchw.movedim(1, -1)
+        flat = gray.reshape(-1).float()
+        if flat.numel() > 0:
+            q_lo = float(torch.quantile(flat, 0.01).item())
+            q_hi = float(torch.quantile(flat, 0.99).item())
+            if q_hi - q_lo > 1e-4:
+                gray = ((gray - q_lo) / (q_hi - q_lo)).clamp(0.0, 1.0)
+            else:
+                gray = gray.clamp(0.0, 1.0)
+        return gray.expand(1, th, tw, 3).contiguous().float().cpu()
+    except Exception as exc:
+        logger.warning("[CameraAdjust] Failed to decode 3DGS depth PNG: %s", exc)
+        return None
+
+
 def fill_3dgs_holes(
     img_rgba_or_rgb: torch.Tensor,
     draft_image: Optional[torch.Tensor] = None,

@@ -148,6 +148,9 @@ def _register_routes() -> bool:
             render_ref_b64 = data.get("render_ref_b64")
             if render_ref_b64 is not None and not isinstance(render_ref_b64, str):
                 render_ref_b64 = None
+            depth_capture_b64 = data.get("depth_capture_b64")
+            if depth_capture_b64 is not None and not isinstance(depth_capture_b64, str):
+                depth_capture_b64 = None
             preview_3d_denoise = prerender_utils.clamp_3d_denoise(
                 data.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)
             )
@@ -174,6 +177,7 @@ def _register_routes() -> bool:
                     "draft_orientation": draft_orientation,
                     "use_3d_ref": use_3d_ref,
                     "render_ref_b64": render_ref_b64,
+                    "depth_capture_b64": depth_capture_b64,
                     "preview_3d_denoise": preview_3d_denoise,
                 }
                 state["resumed"] = True
@@ -1656,6 +1660,7 @@ class InteractiveCameraAdjust:
 
         use_3d_ref = bool(result.get("use_3d_ref", False))
         render_ref_b64 = result.get("render_ref_b64")
+        depth_capture_b64 = result.get("depth_capture_b64")
         preview_3d_denoise = prerender_utils.clamp_3d_denoise(
             result.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)
         )
@@ -1695,6 +1700,12 @@ class InteractiveCameraAdjust:
                 pan_x=pan_x,
                 pan_y=pan_y,
             )
+
+        if changed and depth_capture_b64:
+            rotated_depth = prerender_utils.decode_3dgs_depth_b64(depth_capture_b64, target_h, target_w)
+            if rotated_depth is not None:
+                depth_out = rotated_depth
+                logger.info("[CameraAdjust] Node %s -> using rotated 3DGS depth_map (%dx%d)", node_id, target_w, target_h)
 
         if swap_3d_ref:
             ref_rgba = _b64_to_rgba_tensor(render_ref_b64, target_h, target_w)

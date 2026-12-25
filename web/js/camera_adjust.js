@@ -767,6 +767,9 @@ uniform mat4 u_view;
 uniform mat4 u_proj;
 uniform vec2 u_viewport;
 uniform vec2 u_focal;
+uniform float u_depthMode;
+uniform float u_invZNear;
+uniform float u_invZFar;
 
 varying vec4 v_color;
 varying vec2 v_pos;
@@ -855,7 +858,13 @@ void main() {
     vec2 majorAxis = min(sqrt(2.0 * lambda1), maxPx) * diagVec;
     vec2 minorAxis = min(sqrt(2.0 * lambda2), maxPx) * vec2(diagVec.y, -diagVec.x);
 
-    v_color = col;
+    if (u_depthMode > 0.5) {
+        float invZ = 1.0 / max(cam.z, 0.05);
+        float d = clamp((invZ - u_invZFar) / max(u_invZNear - u_invZFar, 1e-4), 0.0, 1.0);
+        v_color = vec4(d, d, d, col.a);
+    } else {
+        v_color = col;
+    }
     v_pos = a_quadPos;
     vec2 offsetNdc = (a_quadPos.x * majorAxis + a_quadPos.y * minorAxis) * (2.0 / u_viewport);
     gl_Position = vec4(vCenter + offsetNdc, 0.0, 1.0);
@@ -1081,6 +1090,7 @@ class GaussianSplatRenderer {
         this.customPivot = null; // {x, y, z} or null (= default (0,0,pivotZ))
         this.pickSamples = null; // Float32Array(n*4): x, y, z, opacity
         this.pickCount = 0;
+        this.positions = null; // Float32Array(count*3) for fast depth percentile range
         this.worker = null;
         this.workerUrl = null;
         this.supported = true;
@@ -1123,7 +1133,7 @@ class GaussianSplatRenderer {
         this.program = createProgram(gl, SPLAT_VERTEX_SHADER, SPLAT_FRAGMENT_SHADER);
         gl.useProgram(this.program);
 
-        const uNames = ["u_tex0", "u_tex1", "u_tex2", "u_texCol", "u_texW", "u_texH", "u_view", "u_proj", "u_viewport", "u_focal"];
+        const uNames = ["u_tex0", "u_tex1", "u_tex2", "u_texCol", "u_texW", "u_texH", "u_view", "u_proj", "u_viewport", "u_focal", "u_depthMode", "u_invZNear", "u_invZFar"];
         for (const n of uNames) this.uniforms[n] = gl.getUniformLocation(this.program, n);
         this.attribs.quadPos = gl.getAttribLocation(this.program, "a_quadPos");
         this.attribs.index = gl.getAttribLocation(this.program, "a_index");
@@ -1179,6 +1189,7 @@ class GaussianSplatRenderer {
         const d2 = new Float32Array(texPixels * 4);
         const col = new Uint8Array(texPixels * 4);
         const positions = new Float32Array(count * 3);
+        this.positions = positions;
         const initZ = new Float32Array(count);
 
         for (let i = 0; i < count; i++) {
@@ -1358,7 +1369,32 @@ class GaussianSplatRenderer {
         return { x: h.x, y: h.y, z: h.z };
     }
 
-    render(targetW, targetH, yawDeg, pitchDeg, zoomPct, fillViewport, panX = 0, panY = 0) {
+    computeVisibleInvZRange(view) {
+        if (!this.positions || this.count <= 0) {
+            return { invZNear: 1.0, invZFar: 0.05 };
+        }
+        const stride = Math.max(1, Math.floor(this.count / 4096));
+        const vals = [];
+        const m2 = view[2], m6 = view[6], m10 = view[10], m14 = view[14];
+        for (let i = 0; i < this.count; i += stride) {
+            const j = i * 3;
+            const cz = m2 * this.positions[j] + m6 * this.positions[j + 1] + m10 * this.positions[j + 2] + m14;
+            if (cz > 0.05 && Number.isFinite(cz)) {
+                vals.push(1.0 / cz);
+            }
+        }
+        if (vals.length < 16) {
+            return { invZNear: 1.0, invZFar: 0.05 };
+        }
+        vals.sort((a, b) => a - b);
+        const iLo = Math.min(vals.length - 1, Math.floor(vals.length * 0.02));
+        const iHi = Math.min(vals.length - 1, Math.floor(vals.length * 0.98));
+        const invZFar = vals[iLo];
+        const invZNear = Math.max(invZFar + 1e-4, vals[iHi]);
+        return { invZNear, invZFar };
+    }
+
+    render(targetW, targetH, yawDeg, pitchDeg, zoomPct, fillViewport, panX = 0, panY = 0, depthMode = false) {
         if (!this.ready || !this.gl || !this.program) return;
         const gl = this.gl;
         const w = Math.max(1, Math.floor(targetW));
@@ -1377,7 +1413,7 @@ class GaussianSplatRenderer {
         const view = buildOpenCVOrbitView(yawDeg, pitchDeg, zoomPct, this.getActivePivot(), panX, panY);
         const proj = buildOpenCVProj(fx, fy, w, h);
 
-        if (this.worker) {
+        if (this.worker && !depthMode) {
             this.worker.postMessage({
                 type: "sort",
                 viewZ: [view[2], view[6], view[10], view[14]],
@@ -1406,6 +1442,16 @@ class GaussianSplatRenderer {
         gl.uniformMatrix4fv(this.uniforms.u_proj, false, proj);
         gl.uniform2f(this.uniforms.u_viewport, w, h);
         gl.uniform2f(this.uniforms.u_focal, fx, fy);
+        if (depthMode) {
+            const { invZNear, invZFar } = this.computeVisibleInvZRange(view);
+            gl.uniform1f(this.uniforms.u_depthMode, 1.0);
+            gl.uniform1f(this.uniforms.u_invZNear, invZNear);
+            gl.uniform1f(this.uniforms.u_invZFar, invZFar);
+        } else {
+            gl.uniform1f(this.uniforms.u_depthMode, 0.0);
+            gl.uniform1f(this.uniforms.u_invZNear, 1.0);
+            gl.uniform1f(this.uniforms.u_invZFar, 0.0);
+        }
 
         gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
         gl.enableVertexAttribArray(this.attribs.quadPos);
@@ -1449,6 +1495,27 @@ class GaussianSplatRenderer {
         return dataUrl;
     }
 
+    captureDepthDataUrl(maxSide = 1024, yawDeg = 0, pitchDeg = 0, zoomPct = 0, panX = 0, panY = 0) {
+        if (!this.ready || !this.gl) return "";
+        const refW0 = this.srcW || 1024;
+        const refH0 = this.srcH || 1024;
+        const refScale = Math.min(1, Math.max(64, maxSide) / Math.max(refW0, refH0, 1));
+        const outW = Math.max(64, Math.round(refW0 * refScale));
+        const outH = Math.max(64, Math.round(refH0 * refScale));
+        const prevW = this.canvas.width;
+        const prevH = this.canvas.height;
+        this.render(outW, outH, yawDeg, pitchDeg, zoomPct, true, panX, panY, true);
+        let dataUrl = "";
+        try {
+            // Transparent RGBA PNG: RGB = inverse depth (near=1 white, far=0 black), A = splat coverage.
+            dataUrl = this.canvas.toDataURL("image/png");
+        } catch (err) {
+            console.warn("[CameraAdjust/3DGS] captureDepthDataUrl failed:", err);
+        }
+        this.render(prevW, prevH, yawDeg, pitchDeg, zoomPct, false, panX, panY, false);
+        return dataUrl;
+    }
+
     disposeResources() {
         this.ready = false;
         if (this.worker) {
@@ -1470,6 +1537,7 @@ class GaussianSplatRenderer {
         }
         this.pickSamples = null;
         this.pickCount = 0;
+        this.positions = null;
         this.customPivot = null;
         this.count = 0;
     }
@@ -3162,12 +3230,17 @@ function createCameraAdjustWidget(node) {
         cancelLiveDebounce();
         let previewB64 = null;
         let renderRefB64 = null;
+        let depthCaptureB64 = null;
         const pass2Use3dRef = Boolean(!skipped && isShifted && usingSplatNow() && want3dRefForYaw(state.yaw) && !state.pinned);
         if (!skipped && isShifted) {
             // If the rendered live preview is currently shown, send it; otherwise capture the WebGL mesh.
             const liveShown = state.canLivePreview && state.liveView === "live" && liveMatchesCurrent()
                 && liveImg.style.display !== "none";
             previewB64 = liveShown ? state.live.src : captureCleanPreviewDataUrl();
+            if (usingSplatNow()) {
+                // Always export rotated 3DGS inverse depth (regardless of 3D Ref toggle) for Depth Control LoRA.
+                depthCaptureB64 = splatRenderer.captureDepthDataUrl(1024, state.yaw, state.pitch, state.zoom, state.panX, state.panY);
+            }
             if (pass2Use3dRef) {
                 const refMax = 1024;
                 const refW0 = splatRenderer.srcW || state.imgW || 1024;
@@ -3204,6 +3277,7 @@ function createCameraAdjustWidget(node) {
                     draft_orientation: effectiveDraftOrientation(),
                     use_3d_ref: Boolean(pass2Use3dRef && renderRefB64),
                     render_ref_b64: renderRefB64 || null,
+                    depth_capture_b64: depthCaptureB64 || null,
                     preview_3d_denoise: Number(state.preview3dDenoise) || DEFAULT_PREVIEW_3D_DENOISE,
                 }),
             });

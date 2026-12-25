@@ -778,6 +778,129 @@ def test_three_part_3dgs_upgrade(pkg, ps, events):
     print("PASS: test_three_part_3dgs_upgrade")
 
 
+
+def test_3dgs_depth_export_and_slot2(pkg, ps, events):
+    import base64, io
+    from PIL import Image
+    nodes_mod = sys.modules[f"{pkg.__name__}.nodes"]
+    pr_mod = sys.modules[f"{pkg.__name__}.prerender_utils"]
+    sharp_mod = sys.modules[f"{pkg.__name__}.sharp_utils"]
+
+    # 1. Build RGBA inverse-depth PNG: left=near (white 235), right=far (black 20), center=disoccluded void (alpha=0)
+    pil_d = Image.new("RGBA", (64, 64), (20, 20, 20, 255))
+    for yy in range(64):
+        for xx in range(32):
+            pil_d.putpixel((xx, yy), (235, 235, 235, 255))
+    # Inject transparent hole inside the near/left half and a small seam in the right half
+    for yy in range(24, 40):
+        for xx in range(8, 24):
+            pil_d.putpixel((xx, yy), (0, 0, 0, 0))
+    for yy in range(28, 36):
+        for xx in range(44, 52):
+            pil_d.putpixel((xx, yy), (0, 0, 0, 0))
+    buf = io.BytesIO()
+    pil_d.save(buf, format="PNG")
+    depth_b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # Decode & verify shape, [0, 1] range, polarity (near=white > far=black), and hole fill
+    out_d = pr_mod.decode_3dgs_depth_b64(depth_b64, 96, 128)
+    assert out_d is not None and tuple(out_d.shape) == (1, 96, 128, 3), None if out_d is None else out_d.shape
+    assert out_d.dtype == torch.float32
+    assert float(out_d.min().item()) >= 0.0 and float(out_d.max().item()) <= 1.0
+    # Left (near) is white (>0.85), right (far) is black (<0.15)
+    near_mean = float(out_d[:, 10:20, 4:20, :].mean().item())
+    far_mean = float(out_d[:, 10:20, 100:120, :].mean().item())
+    assert near_mean > 0.85 and far_mean < 0.15, (near_mean, far_mean)
+    # Disoccluded void inside near half must be filled with near depth (NOT hard #000000!)
+    hole_near_mean = float(out_d[:, 44:52, 24:40, :].mean().item())
+    assert hole_near_mean > 0.55, f"Expected near void to be hole-filled, got {hole_near_mean}"
+    # Disoccluded seam inside far half stays low/far
+    hole_far_mean = float(out_d[:, 44:52, 90:100, :].mean().item())
+    assert hole_far_mean < 0.35, f"Expected far void to stay dark/far, got {hole_far_mean}"
+    # Grayscale equality across RGB
+    assert torch.allclose(out_d[..., 0], out_d[..., 1], atol=1e-6)
+    assert torch.allclose(out_d[..., 1], out_d[..., 2], atol=1e-6)
+
+    # Graceful handling of invalid / empty b64
+    assert pr_mod.decode_3dgs_depth_b64(None, 64, 64) is None
+    assert pr_mod.decode_3dgs_depth_b64("", 64, 64) is None
+    assert pr_mod.decode_3dgs_depth_b64("data:image/png;base64,!!!NOT_BASE64!!!", 64, 64) is None
+
+    # 2. Verify InteractiveCameraAdjust slot 2 (depth_map) behavior:
+    #    - Moved + depth_capture_b64 (even with 3D Ref: Off!) -> returns rotated 3DGS depth on slot 2
+    #    - Neutral camera -> keeps original Pass 1 depth_map on slot 2
+    #    - Skipped -> keeps original Pass 1 depth_map on slot 2
+    orig_pred = sharp_mod.predict_splat
+    sharp_mod.predict_splat = lambda _img: {"splat_bytes": b"", "splat_count": 0, "pivot_z": 4.0, "dtype": "fp16", "elapsed": 0.01}
+
+    async def _run_depth_slot():
+        from aiohttp import web as _aio_web
+        from aiohttp.test_utils import TestClient as _TC, TestServer as _TS
+        node = nodes_mod.InteractiveCameraAdjust()
+        draft = torch.full((1, 64, 64, 3), 0.25)
+        orig_depth = torch.linspace(0.0, 1.0, 64).view(1, 64, 1, 1).expand(1, 64, 64, 3).contiguous()
+        fapp = _aio_web.Application()
+        for _r in ps.app.router.routes():
+            if _r.method == "POST":
+                fapp.router.add_post(_r.resource.canonical, _r.handler)
+        async with _TC(_TS(fapp)) as client:
+            # A: Moved + 3D Ref Off + depth_capture_b64 -> slot 2 is rotated 3DGS depth; slot 0 is crisp draft!
+            rb = {}
+            def _wa():
+                rb["a"] = node.execute(
+                    image=draft, depth_map=orig_depth, pause_mode="Always Pause",
+                    depth_mode="External depth_map", vlm_mode="Off", preview_3d_mode="2.5D Depth", node_id="90",
+                )
+            ta = threading.Thread(target=_wa, daemon=True); ta.start()
+            await asyncio.sleep(0.1)
+            await client.post("/camera_adjust/resume", json={
+                "node_id": "90", "horizontal": 30.0, "vertical": 0.0, "zoom": 0.0,
+                "use_3d_ref": False, "depth_capture_b64": depth_b64,
+            })
+            ta.join(timeout=3.0)
+            oa = rb["a"]
+            assert torch.allclose(oa[0], draft, atol=1e-5)  # crisp draft on slot 0 when 3D Ref Off
+            assert float(oa[2][:, 10:20, 4:16, :].mean()) > 0.85  # rotated near=white on slot 2
+            assert float(oa[2][:, 10:20, 48:60, :].mean()) < 0.15  # rotated far=black on slot 2
+            assert abs(oa[5] - 1.0) < 1e-5  # denoise=1.0 when 3D Ref Off
+
+            # B: Neutral camera -> keeps original Pass 1 depth_map even if depth_capture_b64 passed
+            def _wb():
+                rb["b"] = node.execute(
+                    image=draft, depth_map=orig_depth, pause_mode="Always Pause",
+                    depth_mode="External depth_map", vlm_mode="Off", preview_3d_mode="2.5D Depth", node_id="91",
+                )
+            tb = threading.Thread(target=_wb, daemon=True); tb.start()
+            await asyncio.sleep(0.1)
+            await client.post("/camera_adjust/resume", json={
+                "node_id": "91", "horizontal": 0.0, "vertical": 0.0, "zoom": 0.0,
+                "use_3d_ref": False, "depth_capture_b64": depth_b64,
+            })
+            tb.join(timeout=3.0)
+            assert torch.allclose(rb["b"][2], orig_depth, atol=1e-4), float(rb["b"][2].mean())
+
+            # C: Skipped -> keeps original Pass 1 depth_map
+            def _wc():
+                rb["c"] = node.execute(
+                    image=draft, depth_map=orig_depth, pause_mode="Always Pause",
+                    depth_mode="External depth_map", vlm_mode="Off", preview_3d_mode="2.5D Depth", node_id="92",
+                )
+            tc = threading.Thread(target=_wc, daemon=True); tc.start()
+            await asyncio.sleep(0.1)
+            await client.post("/camera_adjust/resume", json={
+                "node_id": "92", "skipped": True, "depth_capture_b64": depth_b64,
+            })
+            tc.join(timeout=3.0)
+            assert torch.allclose(rb["c"][2], orig_depth, atol=1e-4)
+            assert rb["c"][4] == 1  # switch_index 1
+
+    try:
+        asyncio.run(_run_depth_slot())
+    finally:
+        sharp_mod.predict_splat = orig_pred
+    print("PASS: test_3dgs_depth_export_and_slot2")
+
+
 if __name__ == "__main__":
     pkg, ps, events = _load_pack()
     sharp_utils = sys.modules[f"{pkg.__name__}.sharp_utils"]
@@ -786,4 +909,5 @@ if __name__ == "__main__":
     test_render_ref_dual_conditioning_and_guards(pkg, ps, events)
     test_three_part_3dgs_upgrade(pkg, ps, events)
     test_foreground_p25_pivot_and_pan_prompt(pkg, ps, events)
+    test_3dgs_depth_export_and_slot2(pkg, ps, events)
     print("ALL SHARP UNIT TESTS PASSED!")

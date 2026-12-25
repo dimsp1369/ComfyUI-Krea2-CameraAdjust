@@ -654,7 +654,7 @@ def test_static():
     check("workflow links consistent", not errors, errors)
     cam = next(n for n in wf["nodes"] if n["type"] == "InteractiveCameraAdjust")
     check("workflow widgets have vlm_mode Auto and preview_3d_mode",
-          cam["widgets_values"] == ["Always Pause", "Auto (Depth Anything V2 Small)", "Universal Edit (Preserve Scene)", "Auto on Release", 3, 384, "Auto (Fastest Local QwenVL)", "3DGS (SHARP)"],
+          cam["widgets_values"] == ["Always Pause", "Auto (Depth Anything V2 Small)", "Universal Edit (Preserve Scene)", "Auto on Release", 3, 384, "Auto (Fastest Local QwenVL)", "3DGS (SHARP)", "Auto"],
           cam["widgets_values"])
     check("CLIPLoader krea2 + Style Ref LoRA bypassed", next(n for n in wf["nodes"] if n["type"] == "CLIPLoader")["widgets_values"][1] == "krea2" and by_id[2]["mode"] == 4)
 
