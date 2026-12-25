@@ -1,6 +1,6 @@
 """Unit tests for Option 4 SHARP 3DGS backend, pruning, serialization & route (CPU only).
 
-Usage: /workspace/krea2-multiref/.venv/bin/python tests/test_sharp.py
+Usage: SHARP_NO_DOWNLOAD=1 python tests/test_sharp.py
 """
 import asyncio
 import importlib.util

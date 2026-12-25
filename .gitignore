@@ -1,11 +1,29 @@
+# Python / cache
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
-.DS_Store
-Thumbs.db
+.pytest_cache/
 .venv/
 venv/
-.pytest_cache/
+*.egg-info/
+
+# Build / temp
+dist/
+build/
 *.tmp
 *.log
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Model weights & large binary exports (downloaded on first use)
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.gguf
+*.splat
+models/

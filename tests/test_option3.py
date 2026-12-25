@@ -17,7 +17,7 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PACK = os.path.dirname(HERE)
-UPSTREAM = os.environ.get("COMFYUI_UPSTREAM", "/workspace/krea2-multiref/upstream")
+UPSTREAM = os.environ.get("COMFYUI_UPSTREAM", "")
 
 import torch
 

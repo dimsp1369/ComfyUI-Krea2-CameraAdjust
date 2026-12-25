@@ -1,14 +1,22 @@
 [project]
-name = "comfyui-cameraadjust"
-version = "1.0.0"
-description = "Universal interactive camera-angle adjustment node for ComfyUI with live WebGL 3D depth parallax (Depth Anything V2 Small), 2.5D orbit fallback, anchor-ready controls, auto camera prompts, and switch routing."
+name = "comfyui-camera-adjust"
+version = "0.2.0"
+description = "Interactive 3D camera-angle adjustment node for ComfyUI with real-time WebGL 1.0 3D Gaussian Splatting (Apple SHARP), 2.5D depth fallback, click-to-set 3D anchor & pan, hole-filled 3D Ref transfer + VAE init-latent, Live Preview, and built-in zero-compile VLM (Qwen2.5-VL-3B-Instruct) with local HF/GGUF model selection."
 license = { file = "LICENSE" }
-dependencies = []
+readme = "README.md"
+dependencies = [
+    "timm>=1.0.0",
+    "scipy>=1.10.0",
+    "transformers>=4.49.0",
+    "accelerate>=0.30.0",
+    "huggingface_hub>=0.23.0",
+]
 
 [project.urls]
+# Update this URL if you publish under a different GitHub owner/repository name.
 Repository = "https://github.com/dimsp1369/ComfyUI-CameraAdjust"
 
 [tool.comfy]
 PublisherId = "mr47th"
-DisplayName = "ComfyUI Camera Adjust"
+DisplayName = "ComfyUI-CameraAdjust"
 Icon = ""
