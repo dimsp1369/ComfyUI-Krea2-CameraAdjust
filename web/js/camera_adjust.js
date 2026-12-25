@@ -2788,7 +2788,8 @@ function createCameraAdjustWidget(node) {
         state.splatFetchSeq++;
         state.splatReady = false;
         if (state.splatStatus === "loading" || state.splatStatus === "pending") state.splatStatus = "off";
-        splatRenderer.dispose();
+        // Release heavy splat textures + sort worker, but keep the WebGL context alive for the next run!
+        splatRenderer.disposeResources();
         refreshAll();
     }
 
@@ -2809,10 +2810,11 @@ function createCameraAdjustWidget(node) {
                 && liveImg.style.display !== "none";
             previewB64 = liveShown ? state.live.src : captureCleanPreviewDataUrl();
         }
-        // Release WebGL 3DGS VRAM & sort worker immediately before Pass 2 runs
+        // Release WebGL 3DGS textures & sort worker immediately before Pass 2 runs
+        // (keep the WebGL context alive; loseContext() permanently kills the canvas on subsequent runs!)
         state.splatFetchSeq++;
         state.splatReady = false;
-        splatRenderer.dispose();
+        splatRenderer.disposeResources();
 
         try {
             const resp = await api.fetchApi("/camera_adjust/resume", {
