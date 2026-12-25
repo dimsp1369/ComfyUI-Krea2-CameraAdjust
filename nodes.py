@@ -1184,6 +1184,7 @@ def _run_vlm_analysis(state: Dict[str, Any]) -> None:
     """One-shot VLM draft analysis on the paused execution thread (after the widget opened)."""
     node_id = state.get("node_id")
     mode = state.get("vlm_mode", vlm_utils.VLM_AUTO)
+    vlm_model = state.get("vlm_model", vlm_utils.VLM_MODEL_AUTO)
     t0 = time.perf_counter()
     card = None
     try:
@@ -1191,6 +1192,7 @@ def _run_vlm_analysis(state: Dict[str, Any]) -> None:
             state.get("draft_image"),
             scene_prompt=state.get("scene_prompt", ""),
             mode=mode,
+            vlm_model=vlm_model,
         )
     except BaseException as exc:  # noqa: BLE001
         if prerender_utils.is_interrupt(exc):
@@ -1207,7 +1209,7 @@ def _run_vlm_analysis(state: Dict[str, Any]) -> None:
     logger.info(
         "[CameraAdjust] Node %s VLM draft analysis: %s in %.2fs%s",
         node_id, state["vlm_status"], elapsed,
-        (" (%s, %s)" % (card.get("subject"), card.get("draft_orientation"))) if card else "",
+        (" [%s: %s] (%s, %s)" % (card.get("backend", "vlm"), card.get("model", "?"), card.get("subject"), card.get("draft_orientation"))) if card else "",
     )
     _send_ws_event("camera_adjust.scene_card", {
         "node_id": node_id,
@@ -1344,7 +1346,7 @@ class InteractiveCameraAdjust:
                     cls.VLM_MODES,
                     {
                         "default": vlm_utils.VLM_AUTO,
-                        "tooltip": "One-shot local VLM analysis of the draft (subject + orientation) so camera prompts describe the resulting view. Uses local Qwen GGUF + mmproj via llama-cpp-python. Off = relative prompts.",
+                        "tooltip": "One-shot VLM analysis of the draft (subject + orientation + whole-scene layout). Works zero-compile via built-in transformers Qwen2.5-VL-3B-Instruct (no llama-cpp-python required), or picks local HF/GGUF models. Off = relative prompts.",
                     },
                 ),
             },
@@ -1366,6 +1368,13 @@ class InteractiveCameraAdjust:
                     {
                         "default": sharp_utils.PREVIEW_3D_SHARP,
                         "tooltip": "Interactive viewport backend: 3DGS (SHARP) builds a single-image 3D Gaussian Splatting scene (~1s on RTX 5070 Ti fp16) with 2.5D Depth as instant fallback.",
+                    },
+                ),
+                "vlm_model": (
+                    vlm_utils.list_available_vlm_models(),
+                    {
+                        "default": vlm_utils.VLM_MODEL_AUTO,
+                        "tooltip": "Choose the VLM used for draft scene analysis: Auto, built-in Qwen2.5-VL-3B-Instruct (transformers, zero-compile), any local HuggingFace VLM folder in models/LLM/, or any local GGUF + mmproj pair in models/LLM/GGUF/.",
                     },
                 ),
             },
@@ -1409,6 +1418,7 @@ class InteractiveCameraAdjust:
         negative=None,
         vlm_mode: str = vlm_utils.VLM_AUTO,
         preview_3d_mode: str = sharp_utils.PREVIEW_3D_SHARP,
+        vlm_model: str = vlm_utils.VLM_MODEL_AUTO,
         node_id: str = "0",
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, str, int]:
         node_id = str(node_id)
@@ -1532,6 +1542,7 @@ class InteractiveCameraAdjust:
             "scene_card": None,
             "draft_orientation": None,
             "vlm_mode": vlm_norm,
+            "vlm_model": str(vlm_model or vlm_utils.VLM_MODEL_AUTO),
             "vlm_status": "pending" if vlm_norm != vlm_utils.VLM_OFF else "off",
             "vlm_pending": vlm_norm != vlm_utils.VLM_OFF,
             "sharp_pending": want_sharp,

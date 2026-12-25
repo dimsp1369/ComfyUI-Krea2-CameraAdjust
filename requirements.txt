@@ -1,4 +1,7 @@
-# All dependencies are already included in standard ComfyUI environments.
-# Optional for built-in Auto Depth (Depth Anything V2 Small):
-# transformers>=4.42.0
-# huggingface_hub>=0.23.0
+# Zero-compile dependencies for SHARP 3DGS, Auto Depth, and Built-in VLM (Qwen2.5-VL-3B-Instruct).
+# NOTE: llama-cpp-python is NOT required — it is only used optionally if you select a local GGUF model.
+timm>=1.0.0
+scipy>=1.10.0
+transformers>=4.49.0
+accelerate>=0.30.0
+huggingface_hub>=0.23.0

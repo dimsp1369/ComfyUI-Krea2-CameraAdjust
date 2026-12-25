@@ -126,7 +126,7 @@ CAR_CARD = {
 }
 
 
-def _fake_analyze(image_tensor, scene_prompt="", mode="Auto (Fastest Local QwenVL)", root=None):
+def _fake_analyze(image_tensor, scene_prompt="", mode="Auto (Fastest Local QwenVL)", root=None, vlm_model="Auto"):
     VLM_CALLS.append({"mode": mode, "thread": threading.current_thread().name})
     time.sleep(0.1)
     return dict(CAR_CARD, model="fake-4b")
@@ -641,7 +641,7 @@ def test_static():
     check("Reset clears preview + pin", "function resetCameraToDraft" in js and "resetLivePreview();" in js)
 
     wf = json.load(open(os.path.join(PACK, "examples", "krea2_camera_adjust_workflow.json"), encoding="utf-8"))
-    check("workflow still has 30 links", len(wf["links"]) == 30, len(wf["links"]))
+    check("workflow has 34 links (3DGS VAEEncode + denoise)", len(wf["links"]) == 34, len(wf["links"]))
     by_id = {n["id"]: n for n in wf["nodes"]}
     errors = []
     for lid, oid, oslot, tid, tslot, ltype in wf["links"]:
@@ -653,10 +653,156 @@ def test_static():
             errors.append(lid)
     check("workflow links consistent", not errors, errors)
     cam = next(n for n in wf["nodes"] if n["type"] == "InteractiveCameraAdjust")
-    check("workflow widgets end with vlm_mode Auto",
-          cam["widgets_values"] == ["Always Pause", "Auto (Depth Anything V2 Small)", "Universal Edit (Preserve Scene)", "Auto on Release", 3, 384, "Auto (Fastest Local QwenVL)"],
+    check("workflow widgets have vlm_mode Auto and preview_3d_mode",
+          cam["widgets_values"] == ["Always Pause", "Auto (Depth Anything V2 Small)", "Universal Edit (Preserve Scene)", "Auto on Release", 3, 384, "Auto (Fastest Local QwenVL)", "3DGS (SHARP)"],
           cam["widgets_values"])
     check("CLIPLoader krea2 + Style Ref LoRA bypassed", next(n for n in wf["nodes"] if n["type"] == "CLIPLoader")["widgets_values"][1] == "krea2" and by_id[2]["mode"] == 4)
+
+
+
+# ---------------------------------------------------------------------------
+# 6. Built-in transformers VLM, dynamic vlm_model selector, and fallback routing
+# ---------------------------------------------------------------------------
+def test_transformers_vlm_and_selector():
+    import tempfile
+
+    opt = nodes.InteractiveCameraAdjust.INPUT_TYPES()["optional"]
+    check("INPUT_TYPES has optional vlm_model defaulting to Auto",
+          "vlm_model" in opt
+          and opt["vlm_model"][1]["default"] == vlm_utils.VLM_MODEL_AUTO
+          and vlm_utils.VLM_MODEL_AUTO in opt["vlm_model"][0]
+          and vlm_utils.VLM_BUILTIN_LABEL in opt["vlm_model"][0],
+          list(opt.keys()))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        llm_root = os.path.join(tmp, "LLM")
+        gguf_dir = os.path.join(llm_root, "GGUF")
+        hf_vlm = os.path.join(llm_root, "Qwen-VL", "Qwen3.5-4B-heretic-v2")
+        hf_text = os.path.join(llm_root, "TextOnly-7B")
+        os.makedirs(gguf_dir, exist_ok=True)
+        os.makedirs(hf_vlm, exist_ok=True)
+        os.makedirs(hf_text, exist_ok=True)
+
+        open(os.path.join(gguf_dir, "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"), "wb").write(b"x")
+        open(os.path.join(gguf_dir, "Huihui-Qwen3.5-9B-abliterated.mmproj-Q8_0.gguf"), "wb").write(b"x")
+        with open(os.path.join(hf_vlm, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump({"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5"}, fh)
+        open(os.path.join(hf_vlm, "model.safetensors"), "wb").write(b"x")
+        with open(os.path.join(hf_text, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump({"architectures": ["LlamaForCausalLM"], "model_type": "llama"}, fh)
+        open(os.path.join(hf_text, "model.safetensors"), "wb").write(b"x")
+
+        labels = vlm_utils.list_available_vlm_models(root=llm_root)
+        check("list_available_vlm_models finds Auto, Built-in, local HF VLM, and GGUF (excludes text-only)",
+              labels[0] == "Auto"
+              and labels[1] == vlm_utils.VLM_BUILTIN_LABEL
+              and "HF: Qwen-VL/Qwen3.5-4B-heretic-v2" in labels
+              and "GGUF: Huihui-Qwen3.5-9B-abliterated.Q4_K_M" in labels
+              and not any("TextOnly-7B" in l for l in labels),
+              labels)
+
+        prev_nd = os.environ.get("VLM_NO_DOWNLOAD")
+        os.environ["VLM_NO_DOWNLOAD"] = "1"
+        try:
+            raised = False
+            try:
+                vlm_utils._resolve_builtin_model_source(root=llm_root)
+            except FileNotFoundError:
+                raised = True
+            check("VLM_NO_DOWNLOAD=1 blocks built-in download cleanly", raised)
+        finally:
+            if prev_nd is None:
+                os.environ.pop("VLM_NO_DOWNLOAD", None)
+            else:
+                os.environ["VLM_NO_DOWNLOAD"] = prev_nd
+
+        rich_reply = json.dumps({
+            "subject": "cyberpunk woman",
+            "draft_orientation": "facing_camera",
+            "secondary_objects": "black sports car",
+            "front_details": "pink hair, eyes",
+            "rear_details": "back of head, holographic jacket",
+            "side_details": "sleek car flank",
+            "top_details": "roof and hood",
+            "opposite_side": "far side of black sports car and woman's back",
+            "background_layout": "neon city behind car",
+            "style_summary": "neon cyberpunk rainy night",
+        })
+        seen_tf = {}
+
+        class _FakeProc:
+            def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+                seen_tf["has_image_slot"] = any(p.get("type") == "image" for m in msgs for p in (m["content"] if isinstance(m["content"], list) else []))
+                return "<prompt>"
+            def __call__(self, text=None, images=None, return_tensors="pt"):
+                from PIL import Image as _PI
+                seen_tf["is_pil"] = isinstance(images[0], _PI.Image)
+                return {"input_ids": torch.tensor([[1, 2, 3]])}
+            def decode(self, ids, skip_special_tokens=True):
+                return rich_reply
+
+        class _FakeModel:
+            def to(self, dev): return self
+            def eval(self): return self
+            def generate(self, **kw):
+                seen_tf["max_new_tokens"] = kw.get("max_new_tokens")
+                return torch.tensor([[1, 2, 3, 9, 10]])
+
+        fake_tf = types.ModuleType("transformers")
+        fake_tf.AutoProcessor = type("AP", (), {"from_pretrained": staticmethod(lambda src, **kw: _FakeProc())})
+        fake_tf.AutoModelForImageTextToText = type("AM", (), {"from_pretrained": staticmethod(lambda src, **kw: _FakeModel())})
+        prev_tf = sys.modules.get("transformers")
+        sys.modules["transformers"] = fake_tf
+        try:
+            pil = vlm_utils._image_to_pil(torch.zeros((1, 64, 64, 3)))
+            card = vlm_utils._run_transformers_vlm(pil, hf_vlm, scene_prompt="rainy street", display_name="Qwen3.5-4B-heretic-v2")
+            check("_run_transformers_vlm uses PIL input (no qwen-vl-utils) and parses rich card",
+                  card is not None
+                  and card["backend"] == "transformers"
+                  and card["model"] == "Qwen3.5-4B-heretic-v2"
+                  and card["secondary_objects"] == "black sports car"
+                  and seen_tf.get("is_pil") is True
+                  and seen_tf.get("has_image_slot") is True
+                  and seen_tf.get("max_new_tokens") == vlm_utils.VLM_MAX_TOKENS,
+                  (card, seen_tf))
+        finally:
+            if prev_tf is None: sys.modules.pop("transformers", None)
+            else: sys.modules["transformers"] = prev_tf
+
+        routed = []
+        orig_tf_try = vlm_utils._try_builtin_transformers
+        orig_tf_run = vlm_utils._run_transformers_vlm
+        orig_gguf_run = vlm_utils._run_gguf_vlm
+        orig_llama_ok = vlm_utils._llama_cpp_available
+        try:
+            vlm_utils._try_builtin_transformers = lambda img, sp, root: routed.append(("builtin",)) or {"subject": "s", "draft_orientation": "facing_camera", "backend": "transformers", "model": "builtin"}
+            vlm_utils._run_transformers_vlm = lambda pil, src, scene_prompt="", display_name=None: routed.append(("hf", display_name)) or {"subject": "s", "draft_orientation": "facing_camera", "backend": "transformers", "model": display_name}
+            vlm_utils._run_gguf_vlm = lambda img, pair, scene_prompt="": routed.append(("gguf", pair["name"])) or {"subject": "s", "draft_orientation": "facing_camera", "backend": "gguf", "model": pair["name"]}
+            vlm_utils._llama_cpp_available = lambda: False
+
+            img = torch.zeros((1, 32, 32, 3))
+            vlm_utils.analyze_draft_viewpoint(img, mode=vlm_utils.VLM_AUTO, root=llm_root, vlm_model=vlm_utils.VLM_BUILTIN_LABEL)
+            vlm_utils.analyze_draft_viewpoint(img, mode=vlm_utils.VLM_AUTO, root=llm_root, vlm_model="HF: Qwen-VL/Qwen3.5-4B-heretic-v2")
+            vlm_utils.analyze_draft_viewpoint(img, mode=vlm_utils.VLM_AUTO, root=llm_root, vlm_model="GGUF: Huihui-Qwen3.5-9B-abliterated.Q4_K_M")
+            vlm_utils.analyze_draft_viewpoint(img, mode=vlm_utils.VLM_AUTO, root=llm_root, vlm_model="Auto")
+            vlm_utils._llama_cpp_available = lambda: True
+            vlm_utils.analyze_draft_viewpoint(img, mode=vlm_utils.VLM_AUTO, root=llm_root, vlm_model="Auto")
+            vlm_utils.analyze_draft_viewpoint(img, mode=vlm_utils.VLM_OFF, root=llm_root, vlm_model=vlm_utils.VLM_BUILTIN_LABEL)
+
+            check("analyze_draft_viewpoint routing (Built-in, HF, GGUF->builtin fallback, Auto w/o & w/ llama_cpp, Off)",
+                  routed == [
+                      ("builtin",),
+                      ("hf", "Qwen-VL/Qwen3.5-4B-heretic-v2"),
+                      ("builtin",),
+                      ("hf", "Qwen-VL/Qwen3.5-4B-heretic-v2"),
+                      ("gguf", "Huihui-Qwen3.5-9B-abliterated.Q4_K_M"),
+                  ],
+                  routed)
+        finally:
+            vlm_utils._try_builtin_transformers = orig_tf_try
+            vlm_utils._run_transformers_vlm = orig_tf_run
+            vlm_utils._run_gguf_vlm = orig_gguf_run
+            vlm_utils._llama_cpp_available = orig_llama_ok
 
 
 if __name__ == "__main__":
@@ -666,6 +812,7 @@ if __name__ == "__main__":
     asyncio.run(run_pause_tests())
     test_mocked_llama()
     test_static()
+    test_transformers_vlm_and_selector()
     failed = [r for r in RESULTS if not r[1]]
     print("\n%d/%d checks passed" % (len(RESULTS) - len(failed), len(RESULTS)))
     shutil.rmtree(_tmp, ignore_errors=True)

@@ -33,6 +33,13 @@ VLM_PREFER_9B = "Prefer 9B (Higher Accuracy)"
 VLM_OFF = "Off"
 VLM_MODES = [VLM_AUTO, VLM_PREFER_9B, VLM_OFF]
 
+VLM_MODEL_AUTO = "Auto"
+VLM_BUILTIN_LABEL = "Built-in: Qwen2.5-VL-3B-Instruct (transformers)"
+VLM_BUILTIN_REPO_ID = "Qwen/Qwen2.5-VL-3B-Instruct"
+VLM_BUILTIN_LOCAL_DIRNAME = "Qwen2.5-VL-3B-Instruct"
+VLM_HF_PREFIX = "HF: "
+VLM_GGUF_PREFIX = "GGUF: "
+
 RELATIVE_ORIENTATION = "relative"
 
 # Image-space orientation of the main subject in the draft -> azimuth in degrees.
@@ -255,6 +262,214 @@ def discover_vlm_pairs(root: Optional[str] = None) -> List[Dict[str, Any]]:
     return pairs
 
 
+def _default_llm_roots(root: Optional[str] = None) -> List[str]:
+    """Return candidate ComfyUI/models/LLM directories (parent of GGUF/)."""
+    roots: List[str] = []
+    if root:
+        norm = os.path.normpath(root)
+        roots.append(norm)
+        # If caller passed .../models/LLM/GGUF, also inspect its parent .../models/LLM
+        if os.path.basename(norm).lower() == "gguf":
+            parent = os.path.dirname(norm)
+            if parent:
+                roots.append(parent)
+    try:
+        import folder_paths  # type: ignore
+
+        if hasattr(folder_paths, "get_folder_paths"):
+            for key in ("LLM", "llm", "text_encoders"):
+                try:
+                    for p in folder_paths.get_folder_paths(key) or []:
+                        if p and os.path.isdir(p) and key.lower() == "llm":
+                            roots.append(os.path.normpath(p))
+                except Exception:
+                    pass
+        md = getattr(folder_paths, "models_dir", None)
+        if md:
+            roots.append(os.path.normpath(os.path.join(md, "LLM")))
+    except Exception:
+        pass
+    if not roots:
+        here = os.path.dirname(os.path.abspath(__file__))
+        roots.append(os.path.normpath(os.path.join(here, "..", "..", "models", "LLM")))
+    dedup: List[str] = []
+    seen = set()
+    for r in roots:
+        k = os.path.normcase(os.path.abspath(r))
+        if k not in seen:
+            seen.add(k)
+            dedup.append(r)
+    return dedup
+
+
+_HF_VLM_KEYWORDS = (
+    "forconditionalgeneration",
+    "vision2seq",
+    "imagetexttotext",
+    "qwen2_vl",
+    "qwen2_5_vl",
+    "qwen3_vl",
+    "qwen3_5",
+    "llava",
+    "paligemma",
+    "internvl",
+    "minicpmv",
+    "pixtral",
+    "idefics",
+    "mllama",
+)
+
+
+def _is_hf_vlm_dir(dirpath: str) -> bool:
+    cfg_path = os.path.join(dirpath, "config.json")
+    if not os.path.isfile(cfg_path):
+        return False
+    try:
+        entries = os.listdir(dirpath)
+    except OSError:
+        return False
+    has_weights = any(
+        fn.lower().endswith((".safetensors", ".bin")) and not fn.lower().startswith("mmproj")
+        for fn in entries
+    )
+    if not has_weights:
+        return False
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    archs = " ".join(str(a).lower() for a in (cfg.get("architectures") or []))
+    mtype = str(cfg.get("model_type") or "").lower()
+    if any(k in archs or k in mtype for k in _HF_VLM_KEYWORDS):
+        return True
+    has_preproc = os.path.isfile(os.path.join(dirpath, "preprocessor_config.json"))
+    if has_preproc and ("vision" in mtype or "vl" in mtype or "vision_config" in cfg):
+        return True
+    return False
+
+
+def discover_hf_vlm_models(root: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Discover local HuggingFace VLM directories under ComfyUI/models/LLM/."""
+    found: List[Dict[str, Any]] = []
+    seen = set()
+    skip_dirs = {"gguf", "prompts", ".cache", "__pycache__"}
+    for llm_root in _default_llm_roots(root):
+        if not os.path.isdir(llm_root):
+            continue
+        base_depth = llm_root.rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, _filenames in os.walk(llm_root):
+            depth = dirpath.rstrip(os.sep).count(os.sep) - base_depth
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not d.startswith(".") and d.lower() not in skip_dirs
+            )
+            if depth >= 3:
+                dirnames[:] = []
+            if depth == 0:
+                continue
+            if _is_hf_vlm_dir(dirpath):
+                norm_path = os.path.normcase(os.path.abspath(dirpath))
+                if norm_path in seen:
+                    dirnames[:] = []
+                    continue
+                seen.add(norm_path)
+                rel = os.path.relpath(dirpath, llm_root).replace(os.sep, "/")
+                found.append({
+                    "label": f"{VLM_HF_PREFIX}{rel}",
+                    "name": rel,
+                    "path": dirpath,
+                    "backend": "transformers",
+                    "size_b": model_size_b(rel),
+                })
+                # Don't descend inside a valid model directory
+                dirnames[:] = []
+    found.sort(key=lambda item: item["label"].lower())
+    return found
+
+
+def discover_vlm_catalog(root: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Return full selectable VLM catalog: built-in transformers, local HF folders, and local GGUF pairs."""
+    catalog: List[Dict[str, Any]] = [
+        {
+            "label": VLM_BUILTIN_LABEL,
+            "name": VLM_BUILTIN_LOCAL_DIRNAME,
+            "repo_id": VLM_BUILTIN_REPO_ID,
+            "backend": "transformers",
+            "builtin": True,
+            "size_b": 3.0,
+        }
+    ]
+    for hf in discover_hf_vlm_models(root):
+        # Skip duplicate entry if the built-in repo was already downloaded to models/LLM/Qwen2.5-VL-3B-Instruct
+        if os.path.basename(hf["path"]).lower() == VLM_BUILTIN_LOCAL_DIRNAME.lower():
+            catalog[0]["path"] = hf["path"]
+            continue
+        catalog.append(hf)
+    for pair in discover_vlm_pairs(root):
+        catalog.append({
+            "label": f"{VLM_GGUF_PREFIX}{pair['name']}",
+            "name": pair["name"],
+            "model": pair["model"],
+            "mmproj": pair["mmproj"],
+            "backend": "gguf",
+            "size_b": pair.get("size_b", 0.0),
+        })
+    return catalog
+
+
+def list_available_vlm_models(root: Optional[str] = None) -> List[str]:
+    """Return dropdown choices for InteractiveCameraAdjust.vlm_model."""
+    labels = [VLM_MODEL_AUTO]
+    for entry in discover_vlm_catalog(root):
+        lbl = entry["label"]
+        if lbl not in labels:
+            labels.append(lbl)
+    return labels
+
+
+def _llama_cpp_available() -> bool:
+    try:
+        import llama_cpp  # type: ignore  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _no_download_enabled() -> bool:
+    return str(os.environ.get("VLM_NO_DOWNLOAD", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_builtin_model_source(root: Optional[str] = None) -> str:
+    """Resolve local path for built-in Qwen2.5-VL-3B-Instruct, downloading once if allowed."""
+    roots = _default_llm_roots(root)
+    for r in roots:
+        cand = os.path.join(r, VLM_BUILTIN_LOCAL_DIRNAME)
+        if _is_hf_vlm_dir(cand):
+            return cand
+    if _no_download_enabled():
+        raise FileNotFoundError(
+            f"Built-in VLM not found locally and VLM_NO_DOWNLOAD is set ({VLM_BUILTIN_REPO_ID})."
+        )
+    target_dir = os.path.join(roots[0], VLM_BUILTIN_LOCAL_DIRNAME)
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        logger.info("[CameraAdjust] Downloading built-in VLM %s -> %s ...", VLM_BUILTIN_REPO_ID, target_dir)
+        try:
+            snapshot_download(repo_id=VLM_BUILTIN_REPO_ID, local_dir=target_dir)
+        except TypeError:
+            snapshot_download(VLM_BUILTIN_REPO_ID, local_dir=target_dir)
+        if _is_hf_vlm_dir(target_dir):
+            return target_dir
+    except Exception as exc:
+        logger.warning("[CameraAdjust] snapshot_download to %s failed (%s); falling back to HF hub cache.", target_dir, exc)
+    return VLM_BUILTIN_REPO_ID
+
+
 def select_vlm_pair(pairs: List[Dict[str, Any]], mode: str) -> Optional[Dict[str, Any]]:
     if not pairs:
         return None
@@ -306,25 +521,33 @@ VLM_USER_PROMPT = """Analyze the entire 3D scene in this image and return ONLY t
 For a room or landscape, treat the side facing the camera as the front. Output JSON only."""
 
 
-def _image_to_data_uri(image_tensor: Any, max_px: int = VLM_IMAGE_MAX_PX) -> str:
+def _image_to_pil(image_tensor: Any, max_px: int = VLM_IMAGE_MAX_PX):
     from PIL import Image as PILImage
     import numpy as np
 
-    frame = image_tensor[0] if getattr(image_tensor, "ndim", 3) == 4 else image_tensor
-    arr = frame.detach().float().cpu().clamp(0.0, 1.0).numpy()
-    if arr.ndim == 2:
-        arr = np.repeat(arr[..., None], 3, axis=-1)
-    if arr.shape[-1] == 1:
-        arr = np.repeat(arr, 3, axis=-1)
-    elif arr.shape[-1] > 3:
-        arr = arr[..., :3]
-    img = PILImage.fromarray((arr * 255.0).round().astype(np.uint8), mode="RGB")
+    if isinstance(image_tensor, PILImage.Image):
+        img = image_tensor.convert("RGB")
+    else:
+        frame = image_tensor[0] if getattr(image_tensor, "ndim", 3) == 4 else image_tensor
+        arr = frame.detach().float().cpu().clamp(0.0, 1.0).numpy()
+        if arr.ndim == 2:
+            arr = np.repeat(arr[..., None], 3, axis=-1)
+        if arr.shape[-1] == 1:
+            arr = np.repeat(arr, 3, axis=-1)
+        elif arr.shape[-1] > 3:
+            arr = arr[..., :3]
+        img = PILImage.fromarray((arr * 255.0).round().astype(np.uint8), mode="RGB")
     w, h = img.size
     if max(w, h) > max_px:
         scale = max_px / float(max(w, h))
         img = img.resize(
             (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), PILImage.Resampling.LANCZOS
         )
+    return img
+
+
+def _image_to_data_uri(image_tensor: Any, max_px: int = VLM_IMAGE_MAX_PX) -> str:
+    img = _image_to_pil(image_tensor, max_px=max_px)
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=88)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
@@ -471,32 +694,182 @@ def _extract_message_text(resp: Any) -> str:
     return str(text or "")
 
 
-def analyze_draft_viewpoint(
-    image_tensor: Any,
+def _build_user_text(scene_prompt: str = "") -> str:
+    user_text = VLM_USER_PROMPT
+    sp = (scene_prompt or "").strip()
+    if sp:
+        user_text += "\n\nScene description from the author (context only):\n" + sp[:1200]
+    return user_text
+
+
+def _load_transformers_vlm_model(model_source: str, dtype: Any, device: str):
+    import transformers  # type: ignore
+
+    cls_candidates = []
+    for cname in ("AutoModelForImageTextToText", "Qwen2_5_VLForConditionalGeneration", "AutoModelForVision2Seq"):
+        cls = getattr(transformers, cname, None)
+        if cls is not None:
+            cls_candidates.append((cname, cls))
+    if not cls_candidates:
+        raise RuntimeError("No vision-language model class available in transformers")
+
+    last_exc: Optional[BaseException] = None
+    for cname, cls in cls_candidates:
+        for dtype_kw in ("dtype", "torch_dtype"):
+            try:
+                kwargs: Dict[str, Any] = {
+                    dtype_kw: dtype,
+                    "low_cpu_mem_usage": True,
+                }
+                if device == "cuda":
+                    kwargs["device_map"] = "cuda"
+                model = cls.from_pretrained(model_source, **kwargs)
+                if device != "cuda":
+                    model = model.to(device)
+                model.eval()
+                return model, cname
+            except TypeError as exc:
+                last_exc = exc
+                continue
+            except Exception as exc:
+                if _is_oom(exc):
+                    raise
+                last_exc = exc
+                break
+    raise RuntimeError(f"Failed to load transformers VLM from {model_source}: {last_exc}")
+
+
+def _run_transformers_vlm(
+    pil_img: Any,
+    model_source: str,
     scene_prompt: str = "",
-    mode: str = VLM_AUTO,
-    root: Optional[str] = None,
+    display_name: Optional[str] = None,
 ) -> Optional[Dict[str, str]]:
-    """Run the local VLM once on the draft and return a scene card (or None).
+    """Run a zero-compile PyTorch + transformers VLM (no qwen-vl-utils / no llama_cpp)."""
+    model = None
+    processor = None
+    inputs = None
+    generated = None
+    label = display_name or os.path.basename(str(model_source).rstrip("/\\")) or str(model_source)
+    try:
+        import torch
+        from transformers import AutoProcessor  # type: ignore
 
-    Always unloads the VLM before returning.
-    """
-    mode = normalize_vlm_mode(mode)
-    if mode == VLM_OFF:
-        return None
-    pairs = discover_vlm_pairs(root)
-    pair = select_vlm_pair(pairs, mode)
-    if pair is None:
-        logger.info("[CameraAdjust] No local VLM GGUF + mmproj pair found; using relative camera prompts.")
-        return None
+        local_only = _no_download_enabled() and not os.path.isdir(str(model_source))
+        if local_only:
+            raise FileNotFoundError(
+                f"Transformers VLM {model_source!r} is not local and VLM_NO_DOWNLOAD is set."
+            )
 
+        use_cuda = bool(torch.cuda.is_available())
+        if use_cuda:
+            bf16_ok = False
+            try:
+                bf16_ok = bool(torch.cuda.is_bf16_supported())
+            except Exception:
+                bf16_ok = False
+            gpu_dtype = torch.bfloat16 if bf16_ok else torch.float16
+        else:
+            gpu_dtype = torch.float32
+
+        processor = AutoProcessor.from_pretrained(model_source, local_files_only=_no_download_enabled() and os.path.isdir(str(model_source)))
+        device = "cuda" if use_cuda else "cpu"
+        try:
+            model, handler_name = _load_transformers_vlm_model(model_source, gpu_dtype if use_cuda else torch.float32, device)
+        except Exception as exc:
+            if not (use_cuda and _is_oom(exc)):
+                raise
+            logger.warning("[CameraAdjust] Transformers VLM GPU load ran out of memory; retrying on CPU.")
+            release_vlm_memory()
+            device = "cpu"
+            model, handler_name = _load_transformers_vlm_model(model_source, torch.float32, "cpu")
+
+        user_text = _build_user_text(scene_prompt)
+        messages = [
+            {"role": "system", "content": VLM_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": user_text},
+                ],
+            },
+        ]
+        try:
+            prompt_text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        except Exception:
+            fallback_msgs = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image"},
+                        {"type": "text", "text": VLM_SYSTEM_PROMPT + "\n\n" + user_text},
+                    ],
+                }
+            ]
+            prompt_text = processor.apply_chat_template(fallback_msgs, tokenize=False, add_generation_prompt=True)
+
+        inputs = processor(text=[prompt_text], images=[pil_img], return_tensors="pt")
+        # Move tensor inputs onto the model device cleanly
+        if hasattr(inputs, "to"):
+            try:
+                inputs = inputs.to(device)
+            except Exception:
+                inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in dict(inputs).items()}
+        elif isinstance(inputs, dict):
+            inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+
+        in_len = int(inputs["input_ids"].shape[-1]) if "input_ids" in inputs else 0
+        with torch.inference_mode():
+            generated = model.generate(**inputs, max_new_tokens=VLM_MAX_TOKENS, do_sample=False)
+        out_tokens = generated[0][in_len:] if in_len > 0 else generated[0]
+        if hasattr(processor, "decode"):
+            text = processor.decode(out_tokens, skip_special_tokens=True)
+        else:
+            text = processor.tokenizer.decode(out_tokens, skip_special_tokens=True)
+
+        card = parse_scene_card(text)
+        if card is None:
+            logger.warning("[CameraAdjust] Transformers VLM (%s) answer was not a valid scene card: %r", label, str(text)[:300])
+            return None
+        card["backend"] = "transformers"
+        card["model"] = label
+        card["handler"] = handler_name
+        logger.info(
+            "[CameraAdjust] VLM (transformers: %s) scene card: subject=%r, draft_orientation=%s",
+            label, card["subject"], card["draft_orientation"],
+        )
+        return card
+    except BaseException as exc:  # noqa: BLE001
+        if exc.__class__.__name__ == "InterruptProcessingException" or isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        logger.warning(
+            "[CameraAdjust] Transformers VLM (%s) failed (%s: %s); using relative camera prompts.",
+            label, exc.__class__.__name__, exc,
+        )
+        return None
+    finally:
+        del generated, inputs, model, processor
+        generated = None
+        inputs = None
+        model = None
+        processor = None
+        release_vlm_memory()
+
+
+def _run_gguf_vlm(
+    image_tensor: Any,
+    pair: Dict[str, Any],
+    scene_prompt: str = "",
+) -> Optional[Dict[str, str]]:
+    """Run a local GGUF + mmproj VLM via optional llama-cpp-python."""
     llm = None
     handler = None
     try:
         try:
             from llama_cpp import Llama  # type: ignore
         except Exception as exc:
-            logger.info("[CameraAdjust] llama_cpp unavailable (%s); using relative camera prompts.", exc)
+            logger.info("[CameraAdjust] llama_cpp unavailable (%s).", exc)
             return None
 
         data_uri = _image_to_data_uri(image_tensor)
@@ -522,11 +895,7 @@ def analyze_draft_viewpoint(
                 verbose=False,
             )
 
-        user_text = VLM_USER_PROMPT
-        sp = (scene_prompt or "").strip()
-        if sp:
-            user_text += "\n\nScene description from the author (context only):\n" + sp[:1200]
-
+        user_text = _build_user_text(scene_prompt)
         resp = llm.create_chat_completion(
             messages=[
                 {"role": "system", "content": VLM_SYSTEM_PROMPT},
@@ -546,10 +915,11 @@ def analyze_draft_viewpoint(
         if card is None:
             logger.warning("[CameraAdjust] VLM answer was not a valid scene card: %r", text[:300])
             return None
+        card["backend"] = "gguf"
         card["model"] = pair["name"]
         card["handler"] = handler_name
         logger.info(
-            "[CameraAdjust] VLM scene card (%s): subject=%r, draft_orientation=%s",
+            "[CameraAdjust] VLM (gguf: %s) scene card: subject=%r, draft_orientation=%s",
             pair["name"], card["subject"], card["draft_orientation"],
         )
         return card
@@ -567,3 +937,78 @@ def analyze_draft_viewpoint(
         llm = None
         handler = None
         release_vlm_memory()
+
+
+def _try_builtin_transformers(image_tensor: Any, scene_prompt: str, root: Optional[str]) -> Optional[Dict[str, str]]:
+    try:
+        src = _resolve_builtin_model_source(root)
+    except Exception as exc:
+        logger.info("[CameraAdjust] Built-in transformers VLM unavailable (%s); using relative camera prompts.", exc)
+        return None
+    pil_img = _image_to_pil(image_tensor)
+    return _run_transformers_vlm(pil_img, src, scene_prompt=scene_prompt, display_name=VLM_BUILTIN_LOCAL_DIRNAME)
+
+
+def analyze_draft_viewpoint(
+    image_tensor: Any,
+    scene_prompt: str = "",
+    mode: str = VLM_AUTO,
+    root: Optional[str] = None,
+    vlm_model: str = VLM_MODEL_AUTO,
+) -> Optional[Dict[str, str]]:
+    """Run the selected local or built-in VLM once on the draft and return a scene card (or None).
+
+    Supports:
+      - Built-in zero-compile PyTorch + transformers (Qwen/Qwen2.5-VL-3B-Instruct, auto-downloaded on first use)
+      - Local HuggingFace VLM directories under ComfyUI/models/LLM/
+      - Local GGUF + mmproj pairs under ComfyUI/models/LLM/GGUF/ (when llama-cpp-python is installed)
+
+    Always unloads the VLM before returning.
+    """
+    mode = normalize_vlm_mode(mode)
+    if mode == VLM_OFF:
+        return None
+
+    selected = str(vlm_model or VLM_MODEL_AUTO).strip()
+    if not selected:
+        selected = VLM_MODEL_AUTO
+
+    # Explicit user model choice
+    if selected != VLM_MODEL_AUTO:
+        if selected == VLM_BUILTIN_LABEL:
+            return _try_builtin_transformers(image_tensor, scene_prompt, root)
+        catalog = discover_vlm_catalog(root)
+        match = next((e for e in catalog if e["label"] == selected), None)
+        if match is not None:
+            if match["backend"] == "transformers":
+                src = match.get("path") or _resolve_builtin_model_source(root)
+                pil_img = _image_to_pil(image_tensor)
+                return _run_transformers_vlm(pil_img, src, scene_prompt=scene_prompt, display_name=match["name"])
+            if match["backend"] == "gguf":
+                if not _llama_cpp_available():
+                    logger.warning(
+                        "[CameraAdjust] Selected GGUF model %r requires llama-cpp-python (not installed); falling back to built-in transformers VLM.",
+                        selected,
+                    )
+                    return _try_builtin_transformers(image_tensor, scene_prompt, root)
+                return _run_gguf_vlm(image_tensor, match, scene_prompt=scene_prompt)
+        logger.warning("[CameraAdjust] Selected vlm_model %r not found; falling back to Auto routing.", selected)
+
+    # Auto routing (backwards-compatible with vlm_mode)
+    pairs = discover_vlm_pairs(root)
+    if _llama_cpp_available() and pairs:
+        pair = select_vlm_pair(pairs, mode)
+        if pair is not None:
+            card = _run_gguf_vlm(image_tensor, pair, scene_prompt=scene_prompt)
+            if card is not None:
+                return card
+
+    hf_models = discover_hf_vlm_models(root)
+    if hf_models:
+        hf = hf_models[0]
+        pil_img = _image_to_pil(image_tensor)
+        card = _run_transformers_vlm(pil_img, hf["path"], scene_prompt=scene_prompt, display_name=hf["name"])
+        if card is not None:
+            return card
+
+    return _try_builtin_transformers(image_tensor, scene_prompt, root)
