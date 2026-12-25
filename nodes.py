@@ -725,24 +725,23 @@ def build_3dref_prompt(
 ) -> str:
     """Build a 3DGS-faithful prompt locked to Image 1 (3DGS render) with details from Image 2 (draft).
 
-    Avoids VLM orientation-bucket angle guesses that could fight the exact 3DGS camera viewpoint.
+    Avoids VLM orientation-bucket angle guesses that could fight the exact 3DGS camera viewpoint,
+    while preserving the user's full scene_prompt (with only conflicting camera-angle phrases stripped).
     """
     style = _normalize_prompt_style(prompt_style)
     if style == "short":
         return REF3D_FAITHFUL_BASE_PROMPT
     sp_original = (scene_prompt or "").strip()
-    has_style_summary = bool(_card_text(scene_card, "style_summary", ""))
-    details = (
-        sanitize_scene_prompt_for_rotation(sp_original, 90.0, scene_card=scene_card)
-        if (sp_original or has_style_summary)
-        else ""
-    )
-    if not details:
-        return REF3D_FAITHFUL_BASE_PROMPT
-    tail = details.rstrip()
-    if tail and tail[-1] not in ".!?":
-        tail += "."
-    return f"{REF3D_FAITHFUL_BASE_PROMPT} Style & environment details: {tail}"
+    cleaned = strip_camera_conflicts(sp_original) if sp_original else ""
+    if cleaned:
+        return f"{REF3D_FAITHFUL_BASE_PROMPT}\n\n{cleaned}"
+    style_summary = _card_text(scene_card, "style_summary", "")
+    if style_summary:
+        tail = style_summary.rstrip()
+        if tail and tail[-1] not in ".!?":
+            tail += "."
+        return f"{REF3D_FAITHFUL_BASE_PROMPT}\n\nStyle & environment details: {tail}"
+    return REF3D_FAITHFUL_BASE_PROMPT
 
 
 def build_camera_prompt(

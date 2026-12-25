@@ -314,14 +314,15 @@ function build3dRefPrompt(scenePrompt = "", sceneCard = null, promptStyle = "Uni
     const isShort = s === "short" || s === "camera" || s === "camera only" || s === "camera only (short)" || s === "short camera only";
     if (isShort) return REF3D_FAITHFUL_BASE_PROMPT;
     const spOriginal = String(scenePrompt || "").trim();
-    const hasStyleSummary = Boolean(cardText(sceneCard, "style_summary", ""));
-    const details = (spOriginal || hasStyleSummary)
-        ? sanitizeScenePromptForRotation(spOriginal, 90.0, sceneCard)
-        : "";
-    if (!details) return REF3D_FAITHFUL_BASE_PROMPT;
-    let tail = details.replace(/\s+$/, "");
-    if (tail && !/[.!?]$/.test(tail)) tail += ".";
-    return `${REF3D_FAITHFUL_BASE_PROMPT} Style & environment details: ${tail}`;
+    const cleaned = spOriginal ? stripCameraConflicts(spOriginal) : "";
+    if (cleaned) return `${REF3D_FAITHFUL_BASE_PROMPT}\n\n${cleaned}`;
+    const styleSummary = cardText(sceneCard, "style_summary", "");
+    if (styleSummary) {
+        let tail = styleSummary.replace(/\s+$/, "");
+        if (tail && !/[.!?]$/.test(tail)) tail += ".";
+        return `${REF3D_FAITHFUL_BASE_PROMPT}\n\nStyle & environment details: ${tail}`;
+    }
+    return REF3D_FAITHFUL_BASE_PROMPT;
 }
 
 function buildCameraPromptPreview(h, v, z, anchorX, anchorY, promptStyle, scenePrompt = "", sceneCard = null, draftOrientation = null, panX = 0, panY = 0) {

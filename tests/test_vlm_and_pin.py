@@ -805,6 +805,79 @@ def test_transformers_vlm_and_selector():
             vlm_utils._llama_cpp_available = orig_llama_ok
 
 
+
+# ---------------------------------------------------------------------------
+# 7. 3D Ref prompt preserves full user scene_prompt (strips only camera conflicts)
+# ---------------------------------------------------------------------------
+def test_3dref_preserves_scene_prompt():
+    full_sp = (
+        "Shot description:\n"
+        "slightly low angle, 16:9 cyberpunk landscape, full body of the girl uncropped, sleek sports car in the foreground, expansive megacity in the background.\n"
+        "Girl description:\n"
+        "24-year-old East Asian woman with short neon-pink hair, glowing cyan cybernetic eyes, chrome facial implants along the cheekbones, black bodysuit with neon green piping, cropped holographic jacket, slight smirk.\n"
+        "Environment description:\n"
+        "sprawling nighttime megacity, holographic billboards, heavy rain, electric blue and magenta neon palette.\n"
+        "Action description:\n"
+        "leaning casually against the hood of a sleek black cyberpunk sports car with glowing blue underglow, gazing out over the city.\n"
+        "Quality and style:\n"
+        "masterpiece, ultra detailed, hyperrealistic cyberpunk aesthetic, volumetric god rays."
+    )
+    card_with_summary = {
+        "subject": "cyberpunk woman",
+        "draft_orientation": "profile_facing_right",
+        "style_summary": "short one-line VLM summary",
+    }
+    p_full = nodes.build_3dref_prompt(full_sp, scene_card=card_with_summary, prompt_style="Universal Edit (Preserve Scene)")
+    check("3D Ref preserves full multi-section scene_prompt even when VLM style_summary exists",
+          p_full.startswith(nodes.REF3D_FAITHFUL_BASE_PROMPT + "\n\n")
+          and "slightly low angle" not in p_full.lower()
+          and "Girl description:" in p_full
+          and "glowing cyan cybernetic eyes" in p_full
+          and "slight smirk" in p_full
+          and "Environment description:" in p_full
+          and "Action description:" in p_full
+          and "Quality and style:" in p_full
+          and "short one-line VLM summary" not in p_full,
+          p_full)
+    p_fb = nodes.build_3dref_prompt("", scene_card=card_with_summary, prompt_style="Universal Edit (Preserve Scene)")
+    check("3D Ref falls back to style_summary only when scene_prompt is empty",
+          p_fb == nodes.REF3D_FAITHFUL_BASE_PROMPT + "\n\nStyle & environment details: short one-line VLM summary.",
+          p_fb)
+    p_short = nodes.build_3dref_prompt(full_sp, scene_card=card_with_summary, prompt_style="Camera Only (Short)")
+    check("3D Ref Camera Only (Short) returns base prompt only",
+          p_short == nodes.REF3D_FAITHFUL_BASE_PROMPT, p_short)
+    p_only_conflict = nodes.build_3dref_prompt("slightly low angle", scene_card=card_with_summary, prompt_style="Universal Edit (Preserve Scene)")
+    check("3D Ref falls back to style_summary if scene_prompt becomes empty after conflict strip",
+          p_only_conflict == p_fb, p_only_conflict)
+
+    # Exact Python <-> JS parity
+    cases = [
+        (full_sp, card_with_summary, "Universal Edit (Preserve Scene)"),
+        ("", card_with_summary, "Universal Edit (Preserve Scene)"),
+        ("slightly low angle", card_with_summary, "Universal Edit (Preserve Scene)"),
+        ("", None, "Universal Edit (Preserve Scene)"),
+        (full_sp, card_with_summary, "Camera Only (Short)"),
+    ]
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    js_code = (
+        "const fs = require('fs');\n"
+        "const src = fs.readFileSync('web/js/camera_adjust.js', 'utf8');\n"
+        "const s = src.indexOf('const YAW_EPS');\n"
+        "const e = src.indexOf('// WebGL Shader Sources');\n"
+        "const fn = new Function(src.slice(s, e) + '; return build3dRefPrompt;')();\n"
+        "const cases = " + json.dumps(cases) + ";\n"
+        "console.log(JSON.stringify(cases.map(c => fn(c[0], c[1], c[2]))));\n"
+    )
+    proc = subprocess.run(["node", "-e", js_code], cwd=repo_root, capture_output=True, text=True)
+    js_out = json.loads(proc.stdout) if proc.returncode == 0 else []
+    mism = []
+    for c, jp in zip(cases, js_out):
+        pp = nodes.build_3dref_prompt(c[0], c[1], c[2])
+        if pp != jp:
+            mism.append((c[2], pp, jp))
+    check("3D Ref prompt exact Python <-> JS parity (5 cases)",
+          proc.returncode == 0 and not mism, mism[:1] if mism else proc.stderr)
+
 if __name__ == "__main__":
     test_discovery()
     test_parsing()
@@ -813,6 +886,7 @@ if __name__ == "__main__":
     test_mocked_llama()
     test_static()
     test_transformers_vlm_and_selector()
+    test_3dref_preserves_scene_prompt()
     failed = [r for r in RESULTS if not r[1]]
     print("\n%d/%d checks passed" % (len(RESULTS) - len(failed), len(RESULTS)))
     shutil.rmtree(_tmp, ignore_errors=True)

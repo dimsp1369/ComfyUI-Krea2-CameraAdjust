@@ -653,13 +653,15 @@ def test_three_part_3dgs_upgrade(pkg, ps, events):
     assert "image 1" in low3 and "image 2" in low3, p3d
     assert "faithfully re-render and refine the exact 3d camera viewpoint" in low3, p3d
     assert "neon green piping" in low3, p3d
-    for bad in ("front three-quarter", "rear three-quarter", "side profile", "direct rear", "eyes", "smirk", "16:9", "foreground"):
-        assert bad not in low3, f"Unexpected {bad!r} in 3DGS-faithful prompt: {p3d}"
+    # Must contain ZERO VLM orientation-bucket guesses, while preserving the user's full scene_prompt
+    for bad in ("front three-quarter", "rear three-quarter", "side profile", "direct rear"):
+        assert bad not in low3, f"Unexpected VLM angle guess {bad!r} in 3DGS-faithful prompt: {p3d}"
+    assert "eyes" in low3 and "smirk" in low3 and "neon green piping" in low3, p3d
+    assert "\n\n" in p3d, p3d
 
-    # Fallback without style_summary sanitizes raw_sp
+    # Without style_summary, raw_sp is still preserved intact (only camera conflicts stripped)
     p3d_san = nodes_mod.build_3dref_prompt(scene_prompt=raw_sp, scene_card=None)
-    assert "neon green piping" in p3d_san.lower()
-    assert "eyes" not in p3d_san.lower() and "smirk" not in p3d_san.lower() and "foreground" not in p3d_san.lower()
+    assert p3d_san == p3d, (p3d_san, p3d)
 
     # _effective_preview_prompt switches cleanly: 3DGS-faithful inside ±85° w/ render_ref_b64, VLM angle outside
     st_eff = {
