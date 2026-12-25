@@ -4,6 +4,8 @@ Interactive 3D camera-angle adjustment node for **ComfyUI** — pause mid-workfl
 
 Works with **any scene** (characters, vehicles, objects, interiors, landscapes) and **any image-edit / generation workflow** (Krea 2, Qwen-Image-Edit, Flux, SDXL, etc.).
 
+![Interactive Camera Adjust Node](docs/node_preview.png)
+
 ---
 
 ## Key Features
