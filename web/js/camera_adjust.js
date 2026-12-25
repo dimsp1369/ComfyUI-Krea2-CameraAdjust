@@ -719,12 +719,22 @@ const nodeControllers = new Set();
 
 function findControllerByNodeId(nodeId) {
     const target = String(nodeId);
+    const numId = Number(nodeId);
+    const graphNode = app.graph?.getNodeById?.(Number.isFinite(numId) ? numId : target)
+        ?? app.graph?.getNodeById?.(target);
+    if (graphNode && graphNode._cameraAdjustCtrl) {
+        return graphNode._cameraAdjustCtrl;
+    }
+    let fallback = null;
     for (const ctrl of nodeControllers) {
         if (String(ctrl.node?.id) === target) {
-            return ctrl;
+            if (ctrl.node?.graph && ctrl.node.graph === app.graph) {
+                return ctrl;
+            }
+            fallback = ctrl;
         }
     }
-    return null;
+    return fallback;
 }
 
 function getPromptStyleFromNode(node, fallbackStyle) {
