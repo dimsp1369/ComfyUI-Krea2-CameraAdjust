@@ -347,8 +347,9 @@ async def run_pause_tests():
     check("vlm_mode widget options",
           nodes.InteractiveCameraAdjust.INPUT_TYPES()["required"]["vlm_mode"][0]
           == ["Auto (Fastest Local QwenVL)", "Prefer 9B (Higher Accuracy)", "Off"])
-    check("output sockets unchanged",
-          nodes.InteractiveCameraAdjust.RETURN_NAMES == ("image", "preview_image", "depth_map", "camera_prompt", "switch_index"))
+    check("output sockets preserve 0..4 and append denoise",
+          nodes.InteractiveCameraAdjust.RETURN_NAMES == ("image", "preview_image", "depth_map", "camera_prompt", "switch_index", "denoise")
+          and nodes.InteractiveCameraAdjust.RETURN_TYPES == ("IMAGE", "IMAGE", "IMAGE", "STRING", "INT", "FLOAT"))
 
     EVENTS.clear(); RENDER_CALLS.clear(); DEPTH_CALLS.clear(); VLM_CALLS.clear()
     t0 = time.time()
@@ -417,7 +418,7 @@ async def run_pause_tests():
     out = holder.get("out")
     check("Play with draft_orientation builds scene-aware rear prompt",
           out is not None and out[4] == 2 and out[3].startswith("Rear three-quarter view from behind and to the left"), out[3][:100] if out else holder.get("exc"))
-    check("outputs still 5 values", out is not None and len(out) == 5)
+    check("outputs are 6 values with denoise=1.0", out is not None and len(out) == 6 and abs(out[5] - 1.0) < 1e-6)
 
     # Play override to relative
     EVENTS.clear()

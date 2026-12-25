@@ -144,6 +144,13 @@ def _register_routes() -> bool:
             draft_orientation = data.get("draft_orientation")
             if draft_orientation is not None and not isinstance(draft_orientation, str):
                 draft_orientation = None
+            use_3d_ref = bool(data.get("use_3d_ref", False))
+            render_ref_b64 = data.get("render_ref_b64")
+            if render_ref_b64 is not None and not isinstance(render_ref_b64, str):
+                render_ref_b64 = None
+            preview_3d_denoise = prerender_utils.clamp_3d_denoise(
+                data.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)
+            )
 
             with _state_lock:
                 state = _node_states.get(node_id)
@@ -165,6 +172,9 @@ def _register_routes() -> bool:
                     "custom_prompt_edited": custom_prompt_edited,
                     "custom_prompt": custom_prompt,
                     "draft_orientation": draft_orientation,
+                    "use_3d_ref": use_3d_ref,
+                    "render_ref_b64": render_ref_b64,
+                    "preview_3d_denoise": preview_3d_denoise,
                 }
                 state["resumed"] = True
                 state["pending_preview"] = None
@@ -223,6 +233,7 @@ def _register_routes() -> bool:
                 "custom_edited": bool(data.get("custom_edited", False)),
                 "draft_orientation": data.get("draft_orientation") if isinstance(data.get("draft_orientation"), str) else None,
                 "render_ref_b64": data.get("render_ref_b64") if isinstance(data.get("render_ref_b64"), str) else "",
+                "preview_3d_denoise": prerender_utils.clamp_3d_denoise(data.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)),
             }
             with _state_lock:
                 state = _node_states.get(node_id)
@@ -406,6 +417,23 @@ def _depth_to_b64(depth_tensor: Optional[torch.Tensor], max_px: int = 512) -> st
     buf = io.BytesIO()
     pil_img.save(buf, format="PNG", optimize=True)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _b64_to_rgba_tensor(data_url: str, target_h: int, target_w: int) -> Optional[torch.Tensor]:
+    """Decode a PNG/JPEG data URI to a (1, target_h, target_w, 4) float32 RGBA tensor preserving alpha."""
+    if not _pil_available or not data_url:
+        return None
+    try:
+        encoded = data_url.split(",", 1)[1] if "," in data_url else data_url
+        raw = base64.b64decode(encoded)
+        pil_img = PILImage.open(io.BytesIO(raw)).convert("RGBA")
+        if pil_img.size != (target_w, target_h):
+            pil_img = pil_img.resize((target_w, target_h), PILImage.Resampling.LANCZOS)
+        arr = np.asarray(pil_img, dtype=np.float32) / 255.0
+        return torch.from_numpy(arr).unsqueeze(0).contiguous()
+    except Exception as exc:
+        logger.warning("[CameraAdjust] Failed to decode RGBA preview: %s", exc)
+        return None
 
 
 def _b64_to_tensor(data_url: str, target_h: int, target_w: int) -> Optional[torch.Tensor]:
@@ -772,8 +800,10 @@ def _render_ref_tag(state: Optional[Dict[str, Any]], req: Optional[Dict[str, Any
     b64 = req.get("render_ref_b64") or ""
     if not isinstance(b64, str) or not b64.strip():
         return ""
+    den = prerender_utils.clamp_3d_denoise(req.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE))
+    den_q = round(den / 0.02) * 0.02
     digest = hashlib.sha1(b64.encode("ascii", errors="ignore")).hexdigest()[:12]
-    return f"3d:{digest}"
+    return f"3d:{digest}:d{den_q:.2f}"
 
 
 def _preview_cache_key(
@@ -914,7 +944,7 @@ def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None
                 if d_img is not None and hasattr(d_img, "shape") and d_img.ndim == 4:
                     target_h, target_w = int(d_img.shape[1]), int(d_img.shape[2])
             if target_h > 0 and target_w > 0:
-                render_ref_image = _b64_to_tensor(req["render_ref_b64"], target_h, target_w)
+                render_ref_image = _b64_to_rgba_tensor(req["render_ref_b64"], target_h, target_w)
         try:
             out = prerender_utils.render_single_preview(
                 model=ctx.get("model"),
@@ -928,6 +958,7 @@ def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None
                 seed=prerender_utils.PREVIEW_SEED,
                 pinned_image=pinned_image,
                 render_ref_image=render_ref_image,
+                preview_3d_denoise=float(req.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)),
             )
         except BaseException as exc:  # noqa: BLE001
             with _state_lock:
@@ -974,6 +1005,7 @@ def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None
             "depth_b64": depth_b64,
             "pinned_reference": pinned_image is not None,
             "used_3d_ref": bool(out.get("used_3d_ref", False)),
+            "denoise": round(float(out.get("denoise", 1.0)), 3),
             "yaw": req["yaw"],
             "pitch": req["pitch"],
             "zoom": req["zoom"],
@@ -1193,8 +1225,8 @@ class InteractiveCameraAdjust:
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "STRING", "INT")
-    RETURN_NAMES = ("image", "preview_image", "depth_map", "camera_prompt", "switch_index")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "STRING", "INT", "FLOAT")
+    RETURN_NAMES = ("image", "preview_image", "depth_map", "camera_prompt", "switch_index", "denoise")
     FUNCTION = "execute"
     CATEGORY = "image/camera"
 
@@ -1400,7 +1432,7 @@ class InteractiveCameraAdjust:
 
         if skipped:
             logger.info("[CameraAdjust] Node %s -> skipped (switch_index=1).", node_id)
-            return (image, image, depth_out, sp_clean, 1)
+            return (image, image, depth_out, sp_clean, 1, 1.0)
 
         has_manual_override = (
             custom_prompt_edited
@@ -1423,7 +1455,7 @@ class InteractiveCameraAdjust:
                 "[CameraAdjust] Node %s -> neutral angle (switch_index=1).",
                 node_id,
             )
-            return (image, image, depth_out, sp_clean, 1)
+            return (image, image, depth_out, sp_clean, 1, 1.0)
         else:
             camera_prompt = build_camera_prompt(
                 horizontal=horizontal,
@@ -1439,15 +1471,40 @@ class InteractiveCameraAdjust:
                 pan_y=pan_y,
             )
 
+        use_3d_ref = bool(result.get("use_3d_ref", False))
+        render_ref_b64 = result.get("render_ref_b64")
+        preview_3d_denoise = prerender_utils.clamp_3d_denoise(
+            result.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)
+        )
+        pinned_active = state.get("pinned_image") is not None
+        swap_3d_ref = (
+            use_3d_ref
+            and not pinned_active
+            and abs(horizontal) <= prerender_utils.REF3D_MAX_YAW_DEG
+            and bool(render_ref_b64)
+        )
+
+        if swap_3d_ref:
+            ref_rgba = _b64_to_rgba_tensor(render_ref_b64, target_h, target_w)
+            if ref_rgba is not None:
+                primary_out = prerender_utils.fill_3dgs_holes(ref_rgba, draft_image=image)
+                reference_out = image  # original crisp draft -> image2
+                denoise_out = float(preview_3d_denoise)
+                logger.info(
+                    "[CameraAdjust] Node %s -> 3DGS swap active (image=filled_3dgs, preview_image=draft, denoise=%.2f, yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, pan=(%.0f%%,%.0f%%), manual=%s)",
+                    node_id, denoise_out, horizontal, vertical, zoom, pan_x, pan_y, has_manual_override,
+                )
+                return (primary_out, reference_out, depth_out, camera_prompt, 2, denoise_out)
+
         preview_out = _b64_to_tensor(preview_b64, target_h, target_w) if preview_b64 else None
         if preview_out is None:
             preview_out = image
 
         logger.info(
-            "[CameraAdjust] Node %s -> yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, manual=%s, switch_index=2, prompt='%s'",
-            node_id, horizontal, vertical, zoom, has_manual_override, camera_prompt,
+            "[CameraAdjust] Node %s -> yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, pan=(%.0f%%,%.0f%%), manual=%s, switch_index=2, denoise=1.00, prompt='%s'",
+            node_id, horizontal, vertical, zoom, pan_x, pan_y, has_manual_override, camera_prompt,
         )
-        return (image, preview_out, depth_out, camera_prompt, 2)
+        return (image, preview_out, depth_out, camera_prompt, 2, 1.0)
 
 
 NODE_CLASS_MAPPINGS = {

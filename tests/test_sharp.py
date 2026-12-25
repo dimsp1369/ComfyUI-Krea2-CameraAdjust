@@ -258,7 +258,14 @@ def test_render_ref_dual_conditioning_and_guards(pkg, ps, events):
     class _FakeQwen:
         @staticmethod
         def execute(clip, prompt, vae=None, image1=None, image2=None):
-            calls.append({"prompt": prompt, "has_img1": image1 is not None, "has_img2": image2 is not None, "img2_shape": tuple(image2.shape) if image2 is not None else None})
+            calls.append({
+                "prompt": prompt,
+                "has_img1": image1 is not None,
+                "has_img2": image2 is not None,
+                "img1_mean": float(image1.mean().item()) if image1 is not None else None,
+                "img2_mean": float(image2.mean().item()) if image2 is not None else None,
+                "img2_shape": tuple(image2.shape) if image2 is not None else None,
+            })
             return ([[torch.zeros(1, 2, 2), {}]],)
 
     qwen_mod = types.ModuleType("comfy_extras.nodes_qwen")
@@ -275,14 +282,18 @@ def test_render_ref_dual_conditioning_and_guards(pkg, ps, events):
         ref = torch.ones(1, 64, 64, 3) * 0.5
         pin = torch.ones(1, 64, 64, 3) * 0.9
 
-        # Dual ref with 3DGS render
+        # Dual ref with 3DGS render -> SWAPPED roles: image1 = 3DGS (0.5), image2 = draft (0.0)
         _, method1 = pr_mod.encode_reference_conditioning(None, None, draft, "test", render_ref_image=ref)
-        assert method1 == "TextEncodeQwenImageEditPlus(image1+3dref)", method1
+        assert method1 == "TextEncodeQwenImageEditPlus(3dref+draft)", method1
         assert calls[-1]["has_img1"] and calls[-1]["has_img2"]
+        assert abs(calls[-1]["img1_mean"] - 0.5) < 1e-4, calls[-1]
+        assert abs(calls[-1]["img2_mean"] - 0.0) < 1e-4, calls[-1]
 
-        # Pin as Base wins over 3DGS render
+        # Pin as Base wins over 3DGS render (keeps draft=image1, pin=image2)
         _, method2 = pr_mod.encode_reference_conditioning(None, None, draft, "test", pinned_image=pin, render_ref_image=ref)
         assert method2 == "TextEncodeQwenImageEditPlus(image1+image2)", method2
+        assert abs(calls[-1]["img1_mean"] - 0.0) < 1e-4, calls[-1]
+        assert abs(calls[-1]["img2_mean"] - 0.9) < 1e-4, calls[-1]
 
         # No ref -> image1 only
         _, method3 = pr_mod.encode_reference_conditioning(None, None, draft, "test")
@@ -319,9 +330,10 @@ def test_render_ref_dual_conditioning_and_guards(pkg, ps, events):
             "width": 64,
             "height": 64,
             "elapsed": 0.12,
-            "method": "TextEncodeQwenImageEditPlus(image1+3dref)" if use_ref else "TextEncodeQwenImageEditPlus",
+            "method": "TextEncodeQwenImageEditPlus(3dref+draft)" if use_ref else "TextEncodeQwenImageEditPlus",
             "steps": 3,
             "used_3d_ref": use_ref,
+            "denoise": float(kw.get("preview_3d_denoise", 0.82)) if use_ref else 1.0,
         }
     pr_mod.render_single_preview = _fake_rsp
     try:
@@ -350,9 +362,10 @@ def test_render_ref_dual_conditioning_and_guards(pkg, ps, events):
             "render_ref_b64": ref_b64,
         })
         assert seen_render[-1]["render_ref_image"] is not None
-        assert tuple(seen_render[-1]["render_ref_image"].shape) == (1, 64, 64, 3)
+        assert tuple(seen_render[-1]["render_ref_image"].shape) == (1, 64, 64, 4)
         ev_r1 = [p for n, p in events if n == "camera_adjust.preview_ready"][-1]
         assert ev_r1["used_3d_ref"] is True, ev_r1
+        assert abs(ev_r1["denoise"] - 0.82) < 1e-3, ev_r1
 
         # Rear view >85 deg must drop render_ref_image
         events.clear()
@@ -368,9 +381,16 @@ def test_render_ref_dual_conditioning_and_guards(pkg, ps, events):
         ev_r2 = [p for n, p in events if n == "camera_adjust.preview_ready"][-1]
         assert ev_r2["used_3d_ref"] is False, ev_r2
 
-        # Verify render_single_preview itself appends REF3D_GUIDANCE_SUFFIX
-        assert "Image 2" in pr_mod.REF3D_GUIDANCE_SUFFIX and "Image 1" in pr_mod.REF3D_GUIDANCE_SUFFIX
-        assert "black or missing background" in pr_mod.REF3D_GUIDANCE_SUFFIX
+        # Verify REF3D_GUIDANCE_SUFFIX reflects swapped roles (Image 1 = 3DGS canvas, Image 2 = draft ref)
+        assert "Image 1" in pr_mod.REF3D_GUIDANCE_SUFFIX and "Image 2" in pr_mod.REF3D_GUIDANCE_SUFFIX
+        assert "from Image 1" in pr_mod.REF3D_GUIDANCE_SUFFIX
+        assert "Image 2 to restore" in pr_mod.REF3D_GUIDANCE_SUFFIX
+
+        # Verify cache tag distinguishes preview_3d_denoise steps (0.02 quantum)
+        t_82 = nodes_mod._render_ref_tag(st_unpinned, {"yaw": 30.0, "render_ref_b64": ref_b64, "preview_3d_denoise": 0.82})
+        t_82b = nodes_mod._render_ref_tag(st_unpinned, {"yaw": 30.0, "render_ref_b64": ref_b64, "preview_3d_denoise": 0.822})
+        t_74 = nodes_mod._render_ref_tag(st_unpinned, {"yaw": 30.0, "render_ref_b64": ref_b64, "preview_3d_denoise": 0.74})
+        assert t_82 == t_82b and t_82 != t_74, (t_82, t_82b, t_74)
     finally:
         pr_mod.render_single_preview = orig_rsp
 
@@ -416,11 +436,206 @@ def test_foreground_p25_pivot_and_pan_prompt(pkg, ps, events):
     print(f"PASS: test_foreground_p25_pivot_and_pan_prompt (pivot_z={pivot_z:.2f}m vs p50={z50:.1f}m)")
 
 
+def test_three_part_3dgs_upgrade(pkg, ps, events):
+    import asyncio, base64, io, threading, time
+    from aiohttp.test_utils import TestClient, TestServer
+    from PIL import Image
+
+    nodes_mod = sys.modules[f"{pkg.__name__}.nodes"]
+    pr_mod = sys.modules[f"{pkg.__name__}.prerender_utils"]
+    sharp_mod = sys.modules[f"{pkg.__name__}.sharp_utils"]
+
+    # 1. fill_3dgs_holes: RGBA voids filled with neighboring scene color, opaque sharp pixels preserved
+    rgba = torch.zeros(1, 64, 64, 4, dtype=torch.float32)
+    rgba[:, :, :, 0] = 0.2
+    rgba[:, :, :, 1] = 0.6
+    rgba[:, :, :, 2] = 0.9
+    rgba[:, :, :, 3] = 1.0
+    # Punch a transparent disocclusion hole (RGB=0, alpha=0) in the center
+    rgba[:, 20:44, 20:44, :] = 0.0
+    filled = pr_mod.fill_3dgs_holes(rgba)
+    assert tuple(filled.shape) == (1, 64, 64, 3)
+    # Opaque border must stay exact
+    assert torch.allclose(filled[:, 0:10, 0:10, :], rgba[:, 0:10, 0:10, :3], atol=1e-4)
+    # Hole center must be smoothly filled with neighbor blue-cyan (NOT pure black)
+    hole_rgb = filled[:, 28:36, 28:36, :]
+    assert float(hole_rgb[..., 1].mean()) > 0.50 and float(hole_rgb[..., 2].mean()) > 0.80, hole_rgb.mean(dim=(0,1,2))
+
+    # Sparse RGBA with draft_image fallback
+    sparse = torch.zeros(1, 64, 64, 4, dtype=torch.float32)
+    draft_warm = torch.zeros(1, 64, 64, 3, dtype=torch.float32)
+    draft_warm[..., 0] = 0.85
+    draft_warm[..., 1] = 0.45
+    draft_warm[..., 2] = 0.25
+    filled_fb = pr_mod.fill_3dgs_holes(sparse, draft_image=draft_warm)
+    assert float(filled_fb[..., 0].mean()) > 0.75, filled_fb.mean(dim=(0,1,2))
+
+    # RGB fallback: dark normal photo with <0.5% black pixels is untouched
+    dark_ok = torch.full((1, 32, 32, 3), 0.05)
+    assert torch.allclose(pr_mod.fill_3dgs_holes(dark_ok), dark_ok)
+    # RGB fallback: large pure-black void gets filled
+    rgb_hole = torch.full((1, 48, 48, 3), 0.7)
+    rgb_hole[:, 16:32, 16:32, :] = 0.0
+    rgb_filled = pr_mod.fill_3dgs_holes(rgb_hole)
+    assert float(rgb_filled[:, 22:26, 22:26, :].mean()) > 0.55
+
+    # 2. render_single_preview: VAE-encoded 3DGS init-latent (both 4D and 5D QwenImageVAE) + denoise
+    sampler_calls = []
+    vae_calls = []
+    qwen_calls = []
+
+    class _FakeQwen:
+        @staticmethod
+        def execute(clip, prompt, vae=None, image1=None, image2=None):
+            qwen_calls.append({"img1_m": float(image1.mean()), "img2_m": float(image2.mean()) if image2 is not None else None})
+            return ([[torch.zeros(1, 2, 2), {}]],)
+
+    qwen_mod = types.ModuleType("comfy_extras.nodes_qwen")
+    qwen_mod.TextEncodeQwenImageEditPlus = _FakeQwen
+    ce_mod = types.ModuleType("comfy_extras")
+    ce_mod.nodes_qwen = qwen_mod
+    prev_ce = sys.modules.get("comfy_extras")
+    prev_q = sys.modules.get("comfy_extras.nodes_qwen")
+    sys.modules["comfy_extras"] = ce_mod
+    sys.modules["comfy_extras.nodes_qwen"] = qwen_mod
+
+    prev_nodes = sys.modules.get("nodes")
+    comfy_nodes_mod = prev_nodes if prev_nodes is not None else types.ModuleType("nodes")
+    sys.modules["nodes"] = comfy_nodes_mod
+    orig_ksampler = getattr(comfy_nodes_mod, "common_ksampler", None)
+    def _fake_ksampler(model, seed, steps, cfg, sampler, sched, pos, neg, latent, denoise=1.0):
+        sampler_calls.append({"shape": tuple(latent["samples"].shape), "denoise": denoise})
+        return (latent,)
+    comfy_nodes_mod.common_ksampler = _fake_ksampler
+
+    def _make_vae(five_d=False):
+        class _V:
+            def encode(self, pixels):
+                vae_calls.append(tuple(pixels.shape))
+                h, w = int(pixels.shape[1]), int(pixels.shape[2])
+                if five_d:
+                    return torch.full((1, 16, 1, h // 8, w // 8), 0.33)
+                return torch.full((1, 16, h // 8, w // 8), 0.33)
+            def decode(self, samples):
+                return torch.full((1, 64, 64, 3), 0.4)
+        return _V()
+
+    try:
+        d_img = torch.full((1, 64, 64, 3), 0.1)
+        out_5d = pr_mod.render_single_preview(
+            model=object(), clip=object(), vae=_make_vae(five_d=True), negative=[[torch.zeros(1, 1), {}]],
+            draft_image=d_img, prompt="Orbit", preview_size=64, preview_steps=3,
+            render_ref_image=rgba, preview_3d_denoise=0.78,
+        )
+        assert out_5d["used_3d_ref"] is True and abs(out_5d["denoise"] - 0.78) < 1e-3
+        assert len(vae_calls) == 1 and len(sampler_calls[-1]["shape"]) == 5
+        assert abs(sampler_calls[-1]["denoise"] - 0.78) < 1e-4
+        # image1 was filled 3DGS (high mean), image2 was draft (0.1)
+        assert qwen_calls[-1]["img1_m"] > 0.45 and abs(qwen_calls[-1]["img2_m"] - 0.1) < 1e-3
+
+        # 4D standard VAE also works
+        out_4d = pr_mod.render_single_preview(
+            model=object(), clip=object(), vae=_make_vae(five_d=False), negative=[[torch.zeros(1, 1), {}]],
+            draft_image=d_img, prompt="Orbit", preview_size=64, preview_steps=3,
+            render_ref_image=rgba, preview_3d_denoise=0.82,
+        )
+        assert len(sampler_calls[-1]["shape"]) == 4 and abs(sampler_calls[-1]["denoise"] - 0.82) < 1e-4
+
+        # denoise=1.0 skips VAE init-latent and uses EmptyLatent
+        vae_before = len(vae_calls)
+        out_full = pr_mod.render_single_preview(
+            model=object(), clip=object(), vae=_make_vae(five_d=True), negative=[[torch.zeros(1, 1), {}]],
+            draft_image=d_img, prompt="Orbit", preview_size=64, preview_steps=3,
+            render_ref_image=rgba, preview_3d_denoise=1.0,
+        )
+        assert len(vae_calls) == vae_before and abs(out_full["denoise"] - 1.0) < 1e-4
+    finally:
+        if orig_ksampler is None: delattr(comfy_nodes_mod, "common_ksampler")
+        else: comfy_nodes_mod.common_ksampler = orig_ksampler
+        if prev_nodes is None: sys.modules.pop("nodes", None)
+        else: sys.modules["nodes"] = prev_nodes
+        if prev_ce is None: sys.modules.pop("comfy_extras", None)
+        else: sys.modules["comfy_extras"] = prev_ce
+        if prev_q is None: sys.modules.pop("comfy_extras.nodes_qwen", None)
+        else: sys.modules["comfy_extras.nodes_qwen"] = prev_q
+
+    # 3. Pass 2 output swap & denoise socket (index 5)
+    assert nodes_mod.InteractiveCameraAdjust.RETURN_TYPES == ("IMAGE", "IMAGE", "IMAGE", "STRING", "INT", "FLOAT")
+    assert nodes_mod.InteractiveCameraAdjust.RETURN_NAMES == ("image", "preview_image", "depth_map", "camera_prompt", "switch_index", "denoise")
+
+    # Build a real RGBA PNG with transparent center hole
+    pil_rgba = Image.new("RGBA", (64, 64), (30, 180, 220, 255))
+    for yy in range(22, 42):
+        for xx in range(22, 42):
+            pil_rgba.putpixel((xx, yy), (0, 0, 0, 0))
+    buf = io.BytesIO()
+    pil_rgba.save(buf, format="PNG")
+    rgba_b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    orig_pred = sharp_mod.predict_splat
+    sharp_mod.predict_splat = lambda _img: {"splat_bytes": b"", "splat_count": 0, "pivot_z": 4.0, "dtype": "fp16", "elapsed": 0.01}
+
+    async def _run_pass2():
+        node = nodes_mod.InteractiveCameraAdjust()
+        draft = torch.full((1, 64, 64, 3), 0.15)
+        from aiohttp import web as _aio_web
+        fresh_app = _aio_web.Application()
+        for _r in ps.app.router.routes():
+            if _r.method == "POST":
+                fresh_app.router.add_post(_r.resource.canonical, _r.handler)
+        async with TestClient(TestServer(fresh_app)) as client:
+            # Case A: 3D Ref active (yaw=35 <= 85) -> image=filled 3DGS, preview_image=draft, denoise=0.76
+            res_box = {}
+            def _w1():
+                res_box["a"] = node.execute(
+                    image=draft, pause_mode="Always Pause", depth_mode="Off (2.5D Only)",
+                    vlm_mode="Off (Relative Prompts)", preview_3d_mode="2.5D Depth", node_id="70",
+                )
+            t1 = threading.Thread(target=_w1, daemon=True); t1.start()
+            await asyncio.sleep(0.1)
+            await client.post("/camera_adjust/resume", json={
+                "node_id": "70", "horizontal": 35.0, "vertical": 0.0, "zoom": 0.0,
+                "use_3d_ref": True, "render_ref_b64": rgba_b64, "preview_3d_denoise": 0.76,
+            })
+            t1.join(timeout=3.0)
+            out_a = res_box["a"]
+            assert len(out_a) == 6
+            assert out_a[4] == 2
+            assert abs(out_a[5] - 0.76) < 1e-4, out_a[5]
+            assert float(out_a[0][:, 28:36, 28:36, 2].mean()) > 0.70  # hole filled cyan/blue
+            assert torch.allclose(out_a[1], draft, atol=1e-5)  # slot 1 = original crisp draft
+
+            # Case B: Rear yaw >85 deg -> no swap, image=draft, denoise=1.0
+            def _w2():
+                res_box["b"] = node.execute(
+                    image=draft, pause_mode="Always Pause", depth_mode="Off (2.5D Only)",
+                    vlm_mode="Off (Relative Prompts)", preview_3d_mode="2.5D Depth", node_id="71",
+                )
+            t2 = threading.Thread(target=_w2, daemon=True); t2.start()
+            await asyncio.sleep(0.1)
+            await client.post("/camera_adjust/resume", json={
+                "node_id": "71", "horizontal": 120.0, "vertical": 0.0, "zoom": 0.0,
+                "use_3d_ref": True, "render_ref_b64": rgba_b64, "preview_3d_denoise": 0.76,
+            })
+            t2.join(timeout=3.0)
+            out_b = res_box["b"]
+            assert out_b[4] == 2 and abs(out_b[5] - 1.0) < 1e-5
+            assert torch.allclose(out_b[0], draft, atol=1e-5)
+
+    try:
+        asyncio.run(_run_pass2())
+    finally:
+        sharp_mod.predict_splat = orig_pred
+
+    print("PASS: test_three_part_3dgs_upgrade")
+
+
 if __name__ == "__main__":
     pkg, ps, events = _load_pack()
     sharp_utils = sys.modules[f"{pkg.__name__}.sharp_utils"]
     test_splat_packing_and_angular_pruning(sharp_utils)
     test_routes_and_fallback(pkg, ps, events)
     test_render_ref_dual_conditioning_and_guards(pkg, ps, events)
+    test_three_part_3dgs_upgrade(pkg, ps, events)
     test_foreground_p25_pivot_and_pan_prompt(pkg, ps, events)
     print("ALL SHARP UNIT TESTS PASSED!")

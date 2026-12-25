@@ -38,11 +38,129 @@ DEFAULT_PREVIEW_SIZE = 384
 PREVIEW_SEED = 424242
 
 REF3D_MAX_YAW_DEG = 85.0
+DEFAULT_PREVIEW_3D_DENOISE = 0.82
+MIN_PREVIEW_3D_DENOISE = 0.35
 REF3D_GUIDANCE_SUFFIX = (
-    "Match the exact camera angle, framing, perspective, and subject placement shown in Image 2, "
-    "while preserving the exact subject identity, clothing, vehicle, details, and lighting from Image 1; "
-    "cleanly inpaint and seamlessly fill any black or missing background regions from Image 2."
+    "Keep the exact camera angle, framing, perspective, and subject placement from Image 1, "
+    "using Image 2 to restore the exact subject identity, clothing, vehicle, fine details, and lighting; "
+    "seamlessly synthesize and sharpen any soft or filled background areas in Image 1."
 )
+
+
+def clamp_3d_denoise(value: Any, default: float = DEFAULT_PREVIEW_3D_DENOISE) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = float(default)
+    if not math.isfinite(v):
+        v = float(default)
+    return max(MIN_PREVIEW_3D_DENOISE, min(1.0, v))
+
+
+def _gaussian_kernel_1d(sigma: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    radius = max(1, int(round(sigma * 2.5)))
+    coords = torch.arange(-radius, radius + 1, device=device, dtype=dtype)
+    k = torch.exp(-(coords * coords) / max(2.0 * sigma * sigma, 1e-6))
+    return k / k.sum().clamp(min=1e-6)
+
+
+def _separable_blur_nchw(x: torch.Tensor, sigma: float) -> torch.Tensor:
+    """Fast separable 2D Gaussian blur for (B, C, H, W) tensor using pure PyTorch conv2d."""
+    if sigma <= 0.1:
+        return x
+    c = int(x.shape[1])
+    k = _gaussian_kernel_1d(sigma, x.device, x.dtype)
+    pad = int(k.shape[0] // 2)
+    h_in, w_in = int(x.shape[2]), int(x.shape[3])
+    # Downsample temporarily for very large kernels so CPU/GPU hole fill stays <15 ms.
+    ds = 1
+    if sigma >= 14.0 and min(h_in, w_in) >= 256:
+        ds = 4
+    elif sigma >= 6.0 and min(h_in, w_in) >= 128:
+        ds = 2
+    if ds > 1:
+        work = F.interpolate(x, size=(max(1, h_in // ds), max(1, w_in // ds)), mode="area")
+        k = _gaussian_kernel_1d(sigma / float(ds), x.device, x.dtype)
+        pad = int(k.shape[0] // 2)
+    else:
+        work = x
+    pad_mode = "reflect" if (work.shape[2] > pad and work.shape[3] > pad) else "replicate"
+    kh = k.view(1, 1, 1, -1).expand(c, 1, 1, -1).contiguous()
+    kv = k.view(1, 1, -1, 1).expand(c, 1, -1, 1).contiguous()
+    out = F.pad(work, (pad, pad, 0, 0), mode=pad_mode)
+    out = F.conv2d(out, kh, groups=c)
+    out = F.pad(out, (0, 0, pad, pad), mode=pad_mode)
+    out = F.conv2d(out, kv, groups=c)
+    if ds > 1:
+        out = F.interpolate(out, size=(h_in, w_in), mode="bilinear", align_corners=False)
+    return out
+
+
+def fill_3dgs_holes(
+    img_rgba_or_rgb: torch.Tensor,
+    draft_image: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fill transparent / disoccluded voids in a 3DGS render using multi-scale normalized convolution.
+
+    Accepts (1, H, W, 4), (H, W, 4), (1, H, W, 3), or (H, W, 3) float tensors in [0, 1].
+    Returns a clean opaque (1, H, W, 3) float32 tensor in [0, 1] with sharp original pixels
+    preserved wherever alpha is high and smooth adjacent-color fill across holes/seams.
+    """
+    t = img_rgba_or_rgb.detach().float()
+    if t.ndim == 3:
+        t = t.unsqueeze(0)
+    t = t[:1]
+    h, w = int(t.shape[1]), int(t.shape[2])
+    has_alpha = int(t.shape[3]) >= 4
+
+    rgb = t[..., :3].clamp(0.0, 1.0).movedim(-1, 1).contiguous()  # (1, 3, H, W)
+    if has_alpha:
+        alpha = t[..., 3:4].clamp(0.0, 1.0).movedim(-1, 1).contiguous()  # (1, 1, H, W)
+        # If virtually every pixel is opaque, return RGB untouched.
+        if float((alpha < 0.98).float().mean().item()) < 0.0005:
+            return rgb.movedim(1, -1).cpu().contiguous()
+    else:
+        # Conservative RGB fallback: treat only pure-black voids (<0.015) as holes when noticeable.
+        luma_max = rgb.max(dim=1, keepdim=True).values
+        hole_mask = (luma_max < 0.015).float()
+        hole_frac = float(hole_mask.mean().item())
+        if hole_frac < 0.005:
+            return rgb.movedim(1, -1).cpu().contiguous()
+        alpha = 1.0 - hole_mask
+
+    # Fallback base behind even the widest disoccluded voids: heavily blurred draft or mean opaque color.
+    opaque_sum = alpha.sum().clamp(min=1e-6)
+    mean_col = (rgb * alpha).sum(dim=(2, 3), keepdim=True) / opaque_sum
+    if draft_image is not None:
+        d = draft_image.detach().float()
+        if d.ndim == 3:
+            d = d.unsqueeze(0)
+        d = d[:1, ..., :3].clamp(0.0, 1.0).to(device=rgb.device, dtype=rgb.dtype)
+        d_nchw = d.movedim(-1, 1)
+        if int(d_nchw.shape[2]) != h or int(d_nchw.shape[3]) != w:
+            d_nchw = F.interpolate(d_nchw, size=(h, w), mode="bilinear", align_corners=False)
+        base_sigma = max(12.0, min(h, w) * 0.08)
+        canvas = _separable_blur_nchw(d_nchw, base_sigma)
+    else:
+        canvas = mean_col.expand(1, 3, h, w).clone()
+
+    # Layer normalized convolutions from coarse -> fine so wide voids get coherent sky/wall tone
+    # while narrow seams hug crisp neighboring pixels.
+    scale = max(0.5, min(h, w) / 512.0)
+    sigmas = (26.0 * scale, 9.0 * scale, 3.0 * scale)
+    premult = rgb * alpha
+    for sigma in sigmas:
+        b_rgb = _separable_blur_nchw(premult, sigma)
+        b_a = _separable_blur_nchw(alpha, sigma)
+        norm_rgb = (b_rgb / b_a.clamp(min=1e-4)).clamp(0.0, 1.0)
+        # Blend in smoothly where this scale has genuine neighbor support.
+        w_scale = (b_a * 4.0).clamp(0.0, 1.0)
+        canvas = canvas * (1.0 - w_scale) + norm_rgb * w_scale
+
+    # Preserve original sharp pixels seamlessly wherever alpha is high (zero edge halos).
+    sharp_w = ((alpha - 0.15) / 0.83).clamp(0.0, 1.0)
+    out = canvas * (1.0 - sharp_w) + rgb * sharp_w
+    return out.clamp(0.0, 1.0).movedim(1, -1).cpu().contiguous()
 
 
 def normalize_live_mode(mode: Any) -> str:
@@ -100,10 +218,12 @@ def encode_reference_conditioning(
 ):
     """Encode prompt with the draft as reference, exactly like Pass 2's TextEncodeQwenImageEditPlus.
 
-    Precedence for image2:
-      1. pinned_image ("Pin as Base"): keeps draft as image1, pinned preview as image2.
-      2. render_ref_image (3DGS viewport capture): keeps draft as image1, 3DGS render as image2.
-      3. Otherwise: draft only (image1).
+    Role assignment:
+      1. pinned_image ("Pin as Base"): image1 = draft, image2 = pinned preview.
+      2. render_ref_image (3DGS viewport capture): SWAPPED roles ->
+         image1 = hole-filled 3DGS render (structural canvas),
+         image2 = original crisp draft (identity / style / lighting reference).
+      3. Otherwise: image1 = draft only.
     Falls back to plain CLIP text encoding plus reference_latents (the ReferenceLatent
     mechanism) if TextEncodeQwenImageEditPlus is unavailable.
     """
@@ -128,15 +248,16 @@ def encode_reference_conditioning(
             ref = render_ref_image[:1] if render_ref_image.ndim == 4 else render_ref_image.unsqueeze(0)
             ref = ref[..., :3]
             try:
-                out = TextEncodeQwenImageEditPlus.execute(clip, prompt, vae=vae, image1=image, image2=ref)
+                # Swapped roles: image1 = hole-filled 3DGS canvas, image2 = original crisp draft
+                out = TextEncodeQwenImageEditPlus.execute(clip, prompt, vae=vae, image1=ref, image2=image)
                 cond = _unwrap_node_output(out)
                 if cond is not None:
-                    return cond, "TextEncodeQwenImageEditPlus(image1+3dref)"
+                    return cond, "TextEncodeQwenImageEditPlus(3dref+draft)"
             except Exception as exc:
                 if is_interrupt(exc):
                     raise
                 logger.warning(
-                    "[CameraAdjust] 3DGS dual reference (image1+3dref) failed (%s); using the draft only.", exc
+                    "[CameraAdjust] 3DGS dual reference (3dref+draft) failed (%s); using the draft only.", exc
                 )
         out = TextEncodeQwenImageEditPlus.execute(clip, prompt, vae=vae, image1=image)
         cond = _unwrap_node_output(out)
@@ -235,6 +356,7 @@ def render_single_preview(
     seed: int = PREVIEW_SEED,
     pinned_image: Optional[torch.Tensor] = None,
     render_ref_image: Optional[torch.Tensor] = None,
+    preview_3d_denoise: float = DEFAULT_PREVIEW_3D_DENOISE,
 ) -> Dict[str, Any]:
     """Render ONE fast placeholder of the draft for the current camera / prompt.
 
@@ -258,16 +380,40 @@ def render_single_preview(
         neg = encode_empty_negative(clip)
 
     use_3d_ref = pinned_image is None and render_ref_image is not None
+    filled_ref = None
+    if use_3d_ref:
+        filled_ref = fill_3dgs_holes(render_ref_image, draft_image=src)
     effective_prompt = str(prompt or "").strip()
     if use_3d_ref:
         effective_prompt = (effective_prompt + " " + REF3D_GUIDANCE_SUFFIX).strip() if effective_prompt else REF3D_GUIDANCE_SUFFIX
     pos, method = encode_reference_conditioning(
-        clip, vae, src, effective_prompt, pinned_image=pinned_image, render_ref_image=render_ref_image
+        clip, vae, src, effective_prompt, pinned_image=pinned_image, render_ref_image=filled_ref
     )
     used_3d_ref = use_3d_ref and ("3dref" in method)
-    latent = _empty_latent(rw, rh)
+
+    eff_denoise = 1.0
+    latent = None
+    target_denoise = clamp_3d_denoise(preview_3d_denoise)
+    if used_3d_ref and filled_ref is not None and vae is not None and target_denoise < 0.999:
+        try:
+            ref_resized = _resize_image(filled_ref, rw, rh)
+            encoded = vae.encode(ref_resized[:, :, :, :3])
+            latent = {"samples": encoded}
+            eff_denoise = target_denoise
+            method = method + f"+init({eff_denoise:.2f})"
+        except Exception as exc:
+            if is_interrupt(exc):
+                raise
+            logger.warning("[CameraAdjust] VAE init-latent encode failed (%s); using EmptyLatent + denoise=1.0.", exc)
+            latent = None
+            eff_denoise = 1.0
+
+    if latent is None:
+        latent = _empty_latent(rw, rh)
+        eff_denoise = 1.0
+
     sampled = comfy_nodes.common_ksampler(
-        model, int(seed), steps, 1.0, "euler", "simple", pos, neg, latent, denoise=1.0
+        model, int(seed), steps, 1.0, "euler", "simple", pos, neg, latent, denoise=eff_denoise
     )[0]
     decoded = vae.decode(sampled["samples"])
     img = _normalize_decoded(decoded)
@@ -288,4 +434,5 @@ def render_single_preview(
         "method": method,
         "steps": steps,
         "used_3d_ref": bool(used_3d_ref),
+        "denoise": round(float(eff_denoise), 3),
     }

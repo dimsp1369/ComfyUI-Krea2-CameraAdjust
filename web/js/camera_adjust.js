@@ -1320,19 +1320,20 @@ class GaussianSplatRenderer {
         this.render(outW, outH, yawDeg, pitchDeg, zoomPct, true, panX, panY);
         let dataUrl = "";
         try {
-            // Composite onto opaque pure black background since alpha stores transmittance
-            // and the Krea 2 guidance prompt explicitly asks to inpaint black/missing regions.
-            const comp = document.createElement("canvas");
-            comp.width = outW;
-            comp.height = outH;
-            const ctx = comp.getContext("2d");
-            if (ctx) {
-                ctx.fillStyle = "#000000";
-                ctx.fillRect(0, 0, outW, outH);
-                ctx.drawImage(this.canvas, 0, 0, outW, outH);
-                dataUrl = mime === "image/jpeg"
-                    ? comp.toDataURL("image/jpeg", quality)
-                    : comp.toDataURL("image/png");
+            if (mime === "image/jpeg") {
+                const comp = document.createElement("canvas");
+                comp.width = outW;
+                comp.height = outH;
+                const ctx = comp.getContext("2d");
+                if (ctx) {
+                    ctx.fillStyle = "#000000";
+                    ctx.fillRect(0, 0, outW, outH);
+                    ctx.drawImage(this.canvas, 0, 0, outW, outH);
+                    dataUrl = comp.toDataURL("image/jpeg", quality);
+                }
+            } else {
+                // Keep transparent alpha=0 in empty/disoccluded regions for backend soft hole fill.
+                dataUrl = this.canvas.toDataURL("image/png");
             }
         } catch (err) {
             console.warn("[CameraAdjust/3DGS] captureDataUrl failed:", err);
@@ -1764,7 +1765,7 @@ function createCameraAdjustWidget(node) {
             <button class="ca-chip" type="button" data-role="auto-toggle" title="Auto: render a live preview after releasing the mouse or slider">Auto</button>
             <button class="ca-chip view" type="button" data-role="view-toggle" style="display:none">3D Draft</button>
             <button class="ca-chip" type="button" data-role="anchor-btn" title="Click to enter Anchor mode, then click the subject to set the 3D orbit pivot (or Shift+Left-Click anytime)">Anchor</button>
-            <button class="ca-chip" type="button" data-role="ref3d-toggle" title="Send the captured 3DGS frame as image2 into Live Preview (auto-disabled past ±85° yaw)" style="display:none">3D Ref: On</button>
+            <button class="ca-chip" type="button" data-role="ref3d-toggle" title="Use hole-filled 3DGS render as image1 + VAE init-latent (draft becomes image2 identity ref; auto-disabled past ±85° yaw)" style="display:none">3D Ref: On</button>
             <button class="ca-chip pin" type="button" data-role="pin-base" title="Pin the current live preview as the base: further previews use the draft (image1) + this view (image2)">Pin as Base</button>
         </div>
         <div class="ca-sliders">
@@ -1792,6 +1793,11 @@ function createCameraAdjustWidget(node) {
                 <span class="ca-slider-label">Pan Y</span>
                 <input class="ca-slider" type="range" min="-100" max="100" step="1" value="0" data-role="pan-y">
                 <span class="ca-slider-val" data-role="pan-y-val">0%</span>
+            </div>
+            <div class="ca-slider-row muted" data-role="denoise-row" title="How strongly Krea 2 re-renders the 3DGS view (0.75 = tighter geometry lock, 0.85 = more creative)">
+                <span class="ca-slider-label">3D Denoise</span>
+                <input class="ca-slider" type="range" min="0.50" max="1.00" step="0.02" value="0.82" data-role="denoise">
+                <span class="ca-slider-val" data-role="denoise-val">0.82</span>
             </div>
             <div class="ca-slider-row muted" data-role="depth-row">
                 <span class="ca-slider-label">3D Depth</span>
@@ -1844,6 +1850,9 @@ function createCameraAdjustWidget(node) {
     const panYInput = q("pan-y");
     const panXVal = q("pan-x-val");
     const panYVal = q("pan-y-val");
+    const denoiseRow = q("denoise-row");
+    const denoiseInput = q("denoise");
+    const denoiseVal = q("denoise-val");
     const draftSelect = q("draft-orientation");
 
     const state = {
@@ -1858,6 +1867,7 @@ function createCameraAdjustWidget(node) {
         zoom: 0,
         panX: 0,
         panY: 0,
+        preview3dDenoise: 0.82,
         pickingAnchor: false,
         hasCustomAnchor: false,
         depthStrength: 0.35,
@@ -2034,6 +2044,7 @@ function createCameraAdjustWidget(node) {
     initWebGL();
 
     const REF3D_MAX_YAW_DEG = 85.0;
+    const DEFAULT_PREVIEW_3D_DENOISE = 0.82;
 
     function computeFittedDraftRect(viewW, viewH, imgW, imgH) {
         const aspect = Math.max(0.05, (imgW || 1) / Math.max(1, imgH || 1));
@@ -2502,7 +2513,11 @@ function createCameraAdjustWidget(node) {
             return false;
         }
         if (state.live.want3dRef !== undefined) {
-            return Boolean(state.live.want3dRef) === want3dRefForYaw(state.yaw);
+            const want = want3dRefForYaw(state.yaw);
+            if (Boolean(state.live.want3dRef) !== want) return false;
+            if (want && state.live.reqDenoise !== undefined) {
+                return Math.abs(Number(state.live.reqDenoise) - Number(state.preview3dDenoise)) < 0.009;
+            }
         }
         return true;
     }
@@ -2539,10 +2554,17 @@ function createCameraAdjustWidget(node) {
                     ref3dToggleBtn.classList.toggle("on", state.use3dRef);
                     ref3dToggleBtn.textContent = state.use3dRef ? "3D Ref: On" : "3D Ref: Off";
                     ref3dToggleBtn.title = state.use3dRef
-                        ? "Sending captured 3DGS frame as image2 into Live Preview (draft stays image1). Auto-skips past ±85° yaw."
+                        ? "Using hole-filled 3DGS render as image1 + VAE init-latent (draft becomes image2 identity ref). Auto-skips past ±85° yaw."
                         : "3DGS reference disabled — Live Preview uses text + draft (image1) only.";
                 }
             }
+        }
+        if (denoiseRow && denoiseInput && denoiseVal) {
+            const active3d = Boolean(usingSplatNow() && want3dRefForYaw(state.yaw) && !state.pinned);
+            denoiseRow.classList.toggle("muted", !active3d);
+            denoiseInput.disabled = !active3d || state.submitting;
+            denoiseInput.value = Number(state.preview3dDenoise).toFixed(2);
+            denoiseVal.textContent = Number(state.preview3dDenoise).toFixed(2);
         }
         autoToggleBtn.classList.toggle("on", state.autoLive);
         autoToggleBtn.textContent = state.autoLive ? "Auto: On" : "Auto: Off";
@@ -2574,7 +2596,10 @@ function createCameraAdjustWidget(node) {
             livePill.classList.add("ready");
             const w = state.live.width || state.previewSize;
             const t = state.live.cached ? "Cached" : (Number(state.live.elapsed || 0).toFixed(1) + "s");
-            const refTag = state.live.used3dRef ? " · 3D Ref" : "";
+            const dVal = state.live.denoise !== undefined ? Number(state.live.denoise) : 1.0;
+            const refTag = state.live.used3dRef
+                ? (" · 3D Ref" + (dVal < 0.999 ? (" d=" + dVal.toFixed(2)) : ""))
+                : "";
             livePill.textContent = "Live Preview" + refTag + " · " + w + "px · " + t;
             livePill.style.display = "inline-flex";
         } else {
@@ -2683,7 +2708,14 @@ function createCameraAdjustWidget(node) {
             return;
         }
         const want3dRef = want3dRefForYaw(cam.yaw);
-        if (state.live && sameCamera(state.live, cam) && state.live.prompt === prompt && Boolean(state.live.want3dRef) === want3dRef) {
+        const reqDenoise = Number(state.preview3dDenoise) || DEFAULT_PREVIEW_3D_DENOISE;
+        if (
+            state.live
+            && sameCamera(state.live, cam)
+            && state.live.prompt === prompt
+            && Boolean(state.live.want3dRef) === want3dRef
+            && (!want3dRef || Math.abs(Number(state.live.reqDenoise ?? DEFAULT_PREVIEW_3D_DENOISE) - reqDenoise) < 0.009)
+        ) {
             state.liveView = "live";
             state.liveRendering = false;
             updateLiveChrome();
@@ -2697,10 +2729,15 @@ function createCameraAdjustWidget(node) {
             const refScale = Math.min(1, refMax / Math.max(refW0, refH0, 1));
             const rw = Math.max(64, Math.round(refW0 * refScale));
             const rh = Math.max(64, Math.round(refH0 * refScale));
-            renderRefB64 = splatRenderer.captureDataUrl(rw, rh, cam.yaw, cam.pitch, cam.zoom, "image/jpeg", 0.92, cam.panX, cam.panY);
+            renderRefB64 = splatRenderer.captureDataUrl(rw, rh, cam.yaw, cam.pitch, cam.zoom, "image/png", 0.92, cam.panX, cam.panY);
         }
         const reqId = String(Date.now()) + "-" + String(++state.liveReqSeq);
-        state.liveActiveReq = { id: reqId, yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, panX: cam.panX, panY: cam.panY, prompt: prompt, want3dRef: Boolean(want3dRef && renderRefB64) };
+        state.liveActiveReq = {
+            id: reqId, yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom,
+            panX: cam.panX, panY: cam.panY, prompt: prompt,
+            want3dRef: Boolean(want3dRef && renderRefB64),
+            reqDenoise: reqDenoise,
+        };
         state.liveRendering = true;
         state.liveError = "";
         updateLiveChrome();
@@ -2716,6 +2753,7 @@ function createCameraAdjustWidget(node) {
                 prompt: prompt,
                 custom_edited: Boolean(state.promptManuallyEdited),
                 draft_orientation: effectiveDraftOrientation(),
+                preview_3d_denoise: reqDenoise,
             };
             if (renderRefB64) payload.render_ref_b64 = renderRefB64;
             const resp = await api.fetchApi("/camera_adjust/render_preview", {
@@ -2796,6 +2834,8 @@ function createCameraAdjustWidget(node) {
             depthSrc: typeof data.depth_b64 === "string" ? data.depth_b64 : "",
             used3dRef: Boolean(data.used_3d_ref),
             want3dRef: Boolean(active.want3dRef),
+            reqDenoise: Number(active.reqDenoise ?? DEFAULT_PREVIEW_3D_DENOISE),
+            denoise: data.denoise !== undefined ? Number(data.denoise) : 1.0,
         };
         state.liveError = "";
         state.liveView = "live";
@@ -3008,11 +3048,22 @@ function createCameraAdjustWidget(node) {
             Math.abs(state.panY) >= PAN_EPS;
         cancelLiveDebounce();
         let previewB64 = null;
+        let renderRefB64 = null;
+        const pass2Use3dRef = Boolean(!skipped && isShifted && usingSplatNow() && want3dRefForYaw(state.yaw) && !state.pinned);
         if (!skipped && isShifted) {
             // If the rendered live preview is currently shown, send it; otherwise capture the WebGL mesh.
             const liveShown = state.canLivePreview && state.liveView === "live" && liveMatchesCurrent()
                 && liveImg.style.display !== "none";
             previewB64 = liveShown ? state.live.src : captureCleanPreviewDataUrl();
+            if (pass2Use3dRef) {
+                const refMax = 1024;
+                const refW0 = splatRenderer.srcW || state.imgW || 1024;
+                const refH0 = splatRenderer.srcH || state.imgH || 1024;
+                const refScale = Math.min(1, refMax / Math.max(refW0, refH0, 1));
+                const rw = Math.max(64, Math.round(refW0 * refScale));
+                const rh = Math.max(64, Math.round(refH0 * refScale));
+                renderRefB64 = splatRenderer.captureDataUrl(rw, rh, state.yaw, state.pitch, state.zoom, "image/png", 0.92, state.panX, state.panY);
+            }
         }
         // Release WebGL 3DGS textures & sort worker immediately before Pass 2 runs
         // (keep the WebGL context alive; loseContext() permanently kills the canvas on subsequent runs!)
@@ -3038,6 +3089,9 @@ function createCameraAdjustWidget(node) {
                     custom_prompt: promptBox.value,
                     custom_prompt_edited: Boolean(state.promptManuallyEdited),
                     draft_orientation: effectiveDraftOrientation(),
+                    use_3d_ref: Boolean(pass2Use3dRef && renderRefB64),
+                    render_ref_b64: renderRefB64 || null,
+                    preview_3d_denoise: Number(state.preview3dDenoise) || DEFAULT_PREVIEW_3D_DENOISE,
                 }),
             });
             if (!resp.ok) {
@@ -3119,6 +3173,7 @@ function createCameraAdjustWidget(node) {
         state.zoom = 0;
         state.panX = 0;
         state.panY = 0;
+        state.preview3dDenoise = DEFAULT_PREVIEW_3D_DENOISE;
         state.anchorX = 0.5;
         state.anchorY = 0.5;
         state.hasCustomAnchor = false;
@@ -3205,6 +3260,16 @@ function createCameraAdjustWidget(node) {
             refreshAll();
         });
         panYInput.addEventListener("change", () => endLiveInteraction(true));
+    }
+    if (denoiseInput) {
+        denoiseInput.addEventListener("pointerdown", () => beginLiveInteraction());
+        denoiseInput.addEventListener("input", () => {
+            const v = Math.max(0.5, Math.min(1.0, Number(denoiseInput.value) || DEFAULT_PREVIEW_3D_DENOISE));
+            state.preview3dDenoise = Math.round(v * 100) / 100;
+            if (denoiseVal) denoiseVal.textContent = state.preview3dDenoise.toFixed(2);
+            updateLiveChrome();
+        });
+        denoiseInput.addEventListener("change", () => endLiveInteraction(true));
     }
 
     function pickAnchorAtClientPos(clientX, clientY) {
