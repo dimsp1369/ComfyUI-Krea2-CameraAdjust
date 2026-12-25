@@ -1491,7 +1491,7 @@ class GaussianSplatRenderer {
 }
 
 function createCameraAdjustWidget(node) {
-    const styleId = "camera-adjust-styles-v3-live";
+    const styleId = "camera-adjust-styles-v4-live";
     if (!document.getElementById(styleId)) {
         const styleEl = document.createElement("style");
         styleEl.id = styleId;
@@ -1785,8 +1785,10 @@ function createCameraAdjustWidget(node) {
                 font-size: 10px;
                 line-height: 1.35;
                 color: #d1d5db;
-                min-height: 48px;
-                max-height: 86px;
+                min-height: 54px;
+                max-height: 480px;
+                flex: 0 0 auto;
+                overflow-y: auto;
                 resize: vertical;
                 outline: none;
                 user-select: text;
@@ -3509,11 +3511,29 @@ function createCameraAdjustWidget(node) {
     resizeObserver.observe(viewport);
 
     // Add DOM widget to ComfyUI node
+    const BASE_PROMPT_H = 58;
+    const BASE_WIDGET_H = 495;
+    let lastExtraPromptH = 0;
     const widget = node.addDOMWidget("camera_adjust_ui", "custom", root, {
         serialize: false,
         hideOnZoom: false,
     });
-    widget.computeSize = (width) => [Math.max(400, width || 430), 495];
+    widget.computeSize = (width) => [Math.max(400, width || 430), BASE_WIDGET_H + lastExtraPromptH];
+
+    // Grow/shrink node height smoothly when user drags the prompt textarea resize handle
+    const promptResizeObserver = new ResizeObserver(() => {
+        const curH = promptBox.offsetHeight || BASE_PROMPT_H;
+        const extra = Math.max(0, Math.round(curH - BASE_PROMPT_H));
+        if (Math.abs(extra - lastExtraPromptH) < 2) return;
+        const delta = extra - lastExtraPromptH;
+        lastExtraPromptH = extra;
+        if (node.size) {
+            const nextH = Math.max(660 + extra, (node.size[1] || 660) + delta);
+            node.setSize?.([node.size[0], nextH]);
+            node.setDirtyCanvas?.(true, true);
+        }
+    });
+    promptResizeObserver.observe(promptBox);
 
     // Enforce comfortable minimum node size
     const origMin = [430, 660];
