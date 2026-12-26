@@ -1,5 +1,7 @@
 # ComfyUI-CameraAdjust
 
+**English** | [Русский](README_RU.md)
+
 Interactive camera-angle adjustment node for **ComfyUI**. The workflow pauses right after Pass 1, builds a low-poly untextured **3D mesh** of the draft with **Hunyuan3D-2 Turbo**, and lets you orbit it in an embedded **WebGL 1.0** viewport. **Play** sends the rotated **Z-buffer depth map** (for a Depth Control LoRA) and a camera prompt to Pass 2. A local **VLM** can write that prompt from the draft and the rotated 3D view.
 
 Works with any scene (characters, vehicles, objects, interiors, landscapes) and any image-edit workflow (Krea 2, Qwen-Image-Edit, Flux, SDXL, etc.).
