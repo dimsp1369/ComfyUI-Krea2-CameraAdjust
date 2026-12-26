@@ -1,4 +1,4 @@
-"""Tests for the VLM draft analyzer, scene-aware prompts, preview-mesh depth and Pin as Base.
+"""Tests for the VLM draft analyzer, scene-aware prompts, pause loop and the clean node interface.
 
 Usage: python tests/test_vlm_and_pin.py   (CPU only, llama_cpp is mocked)
 """
@@ -192,7 +192,7 @@ def test_discovery():
     auto = vlm_utils.select_vlm_pair(pairs, "Auto (Fastest Local QwenVL)")
     nine = vlm_utils.select_vlm_pair(pairs, "Prefer 9B (Higher Accuracy)")
     check("Auto prefers the 4B pair", auto is not None and auto["model"] == m4, auto and auto["name"])
-    check("Prefer 9B selects the 9B pair", nine is not None and nine["model"] == m9, nine and nine["name"])
+    check("legacy Prefer 9B now behaves as Auto (On) and selects the fastest pair", nine is not None and nine["model"] == m4, nine and nine["name"])
     check("Off selects nothing", vlm_utils.select_vlm_pair(pairs, "Off") is None)
     check("missing root -> empty list", vlm_utils.discover_vlm_pairs(os.path.join(_tmp, "nope")) == [])
     check("no folder_paths -> empty list (unit-test fallback)", vlm_utils.discover_vlm_pairs(None) == [])
@@ -227,7 +227,7 @@ def test_parsing():
 def test_scene_parity():
     js_src = open(os.path.join(PACK, "web", "js", "camera_adjust.js"), encoding="utf-8").read()
     start = js_src.index("// scene_prompt camera-conflict cleanup")
-    end = js_src.index("// ---------------------------------------------------------------------------\n// WebGL Shader Sources")
+    end = js_src.index("// ---------------------------------------------------------------------------\n// 3D Camera Orbit Gizmo Overlay")
     block = js_src[start:end]
     orientations = list(vlm_utils.ORIENTATIONS)
     yaws = [-180, -150, -135, -120, -92, -90, -60, -45, -20, -10, -9, 0, 10, 30, 45, 70, 90, 112, 135, 160, 180]
@@ -278,7 +278,8 @@ def test_scene_parity():
           car.startswith("Rear three-quarter view from behind and to the left of the vintage red sports car, seen strictly from behind with the face and front completely out of view, showing glowing red taillights, rear bumper, trunk, rear windshield")
           and "round headlights" not in car
           and "facing away from the camera" not in car
-          and "reverse-angle camera orbit:" in car
+          and "with reversed scene orientation and background perspective" in car
+          and "Final camera instruction:" not in car
           and "Keep the exact same" not in car,
           car)
     exp = {
@@ -331,21 +332,36 @@ def test_scene_parity():
     )
     rear_py = nodes.build_camera_prompt(-134, 35, -15, 0.3, 0.5, scene_prompt=cyber_sp, scene_card=rich_card, pan_y=-20)
     low_r = rear_py.lower()
-    check("rear -134/+35 prompt has whole-scene opposite-side orbit & reversed perspective",
-          "reverse-angle camera orbit" in low_r
-          and "far opposite side of the cyberpunk woman and sleek black cyberpunk sports car" in low_r
-          and "reversed background layout" in low_r
-          and "far opposite flank" in low_r,
-          rear_py)
+    check("rear -134/+35 prompt is tight, has reversed orientation & dedupes duplicate rear clauses",
+          "reversed scene orientation and background perspective" in low_r
+          and "far opposite flank" in low_r
+          and "final camera instruction" not in low_r
+          and low_r.count("cyberpunk woman") == 1
+          and low_r.count("jacket") <= 2
+          and len(rear_py.split()) <= 125,
+          f"words={len(rear_py.split())}: {rear_py}")
     check("rear -134/+35 prompt leaks ZERO pink-elephant facial tokens (eyes/smirk/facial/cheekbones)",
           all(tok not in low_r for tok in ("eyes", "smirk", "facial", "cheekbones", "gazing", "16:9", "in the foreground")),
           rear_py)
-    check("rear -134/+35 prompt uses style_summary and has no double-period or missing period before Final",
-          "Style & environment details:" in rear_py
+    check("rear -134/+35 prompt uses style_summary cleanly without bloated tail",
+          "Style details:" in rear_py
           and "neon green piping" in low_r
-          and ". Final camera instruction:" in rear_py
-          and ".. Final" not in rear_py,
+          and "Final camera instruction:" not in rear_py,
           rear_py[-200:])
+    # Explicit dedupe_clause test for heavy overlap between rear_details & opposite_side
+    dup_card = {
+        "subject": "woman",
+        "draft_orientation": "facing_camera",
+        "rear_details": "back of head, shoulders, cropped jacket, high-heeled combat boots",
+        "opposite_side": "back of head, shoulders, cropped jacket, boots, and the rear of the car",
+    }
+    dup_p = nodes.build_camera_prompt(180, 0, 0, scene_card=dup_card)
+    check("dedupe_clause strips duplicate rear phrases from opposite_side",
+          dup_p.lower().count("back of head") == 1
+          and dup_p.lower().count("cropped jacket") == 1
+          and "rear of the car" in dup_p.lower()
+          and len(dup_p.split()) <= 85,
+          f"words={len(dup_p.split())}: {dup_p}")
 
     # Without VLM style_summary (fallback sanitization of raw scene_prompt)
     rear_san = nodes.build_camera_prompt(-134, 35, -15, scene_prompt=cyber_sp, scene_card=None)
@@ -368,7 +384,7 @@ def test_scene_parity():
         "const fs = require('fs');\n"
         "const src = fs.readFileSync('web/js/camera_adjust.js', 'utf8');\n"
         "const s = src.indexOf('const YAW_EPS');\n"
-        "const e = src.indexOf('// WebGL Shader Sources');\n"
+        "const e = src.indexOf('// 3D Camera Orbit Gizmo Overlay');\n"
         "const mod = new Function(src.slice(s, e) + '; return buildCameraPromptPreview;');\n"
         "const bcp = mod();\n"
         "const cases = " + json.dumps(parity_cases) + ";\n"
@@ -387,10 +403,24 @@ def test_scene_parity():
 
 
 # ---------------------------------------------------------------------------
-# 4. Pause loop: VLM card, preview depth, pin / unpin, reset-like unpin, Play orientation
+# 4. Pause loop: VLM card, mesh build (stubbed), Play orientation, Skip, depth Off
 # ---------------------------------------------------------------------------
 async def run_pause_tests():
     from aiohttp.test_utils import TestClient, TestServer
+    import numpy as np
+
+    mesh_utils = sys.modules["cameraadjust_pkg.mesh_utils"]
+    verts = np.array([[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]], dtype=np.float32)
+    faces = np.array([[0, 1, 2]], dtype=np.uint32)
+    packed = mesh_utils.pack_cmsh(verts, np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (3, 1)), faces)
+    mesh_calls = []
+
+    def _fake_mesh(image, progress_cb=None, **kwargs):
+        mesh_calls.append(1)
+        return {"mesh_bytes": packed, "mesh_meta": {"mesh_vertex_count": 3, "mesh_face_count": 1}}
+
+    mesh_utils.predict_lowpoly_mesh = _fake_mesh
+    nodes.clear_scene_cache()
 
     client = TestClient(TestServer(_fake_server.app))
     await client.start_server()
@@ -415,16 +445,6 @@ async def run_pause_tests():
             await asyncio.sleep(0.02)
         return th, holder
 
-    async def wait_latest(node_id, req_id, timeout=8.0):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            r = await client.get("/camera_adjust/preview", params={"node_id": node_id})
-            d = await r.json()
-            if d.get("preview") and d["preview"].get("request_id") == req_id:
-                return d["preview"]
-            await asyncio.sleep(0.05)
-        return None
-
     async def wait_card(node_id, timeout=5.0):
         t0 = time.time()
         while time.time() - t0 < timeout:
@@ -435,17 +455,17 @@ async def run_pause_tests():
             await asyncio.sleep(0.05)
         return None
 
-    check("vlm_mode widget options",
-          nodes.InteractiveCameraAdjust.INPUT_TYPES()["required"]["vlm_mode"][0]
-          == ["Auto (Fastest Local QwenVL)", "Prefer 9B (Higher Accuracy)", "Off"])
-    check("output sockets preserve 0..4 and append denoise",
-          nodes.InteractiveCameraAdjust.RETURN_NAMES == ("image", "preview_image", "depth_map", "camera_prompt", "switch_index", "denoise")
-          and nodes.InteractiveCameraAdjust.RETURN_TYPES == ("IMAGE", "IMAGE", "IMAGE", "STRING", "INT", "FLOAT"))
+    it = nodes.InteractiveCameraAdjust.INPUT_TYPES()
+    check("vlm_mode widget options", it["required"]["vlm_mode"][0] == ["Auto (On)", "Off"], it["required"]["vlm_mode"])
+    check("output sockets are image, depth_map, camera_prompt, switch_index",
+          nodes.InteractiveCameraAdjust.RETURN_NAMES == ("image", "depth_map", "camera_prompt", "switch_index")
+          and nodes.InteractiveCameraAdjust.RETURN_TYPES == ("IMAGE", "IMAGE", "STRING", "INT"))
+    check("required inputs are the 5 clean ones", list(it["required"]) == ["image", "pause_mode", "depth_mode", "prompt_style", "vlm_mode"], list(it["required"]))
+    check("optional inputs are the 4 clean ones", list(it["optional"]) == ["depth_map", "scene_prompt", "vlm_model", "mesh"], list(it["optional"]))
 
-    EVENTS.clear(); RENDER_CALLS.clear(); DEPTH_CALLS.clear(); VLM_CALLS.clear()
+    EVENTS.clear(); DEPTH_CALLS.clear(); VLM_CALLS.clear(); mesh_calls.clear()
     t0 = time.time()
-    th, holder = await start_exec("v1", model=object(), clip=FakeClip(), vae=FakeVAE(),
-                                  scene_prompt="A sleek vintage red sports car on a rainy neon street")
+    th, holder = await start_exec("v1", scene_prompt="A sleek vintage red sports car on a rainy neon street")
     waiting = [p for e, p in EVENTS if e == "camera_adjust.waiting"]
     check("pause opens immediately (VLM runs after the widget opens)",
           bool(waiting) and time.time() - t0 < 1.5 and waiting[-1].get("vlm_status") == "pending",
@@ -457,99 +477,60 @@ async def run_pause_tests():
           and cards and cards[-1]["scene_card"]["subject"] == "vintage red sports car",
           st and st.get("vlm_status"))
     check("VLM ran once on the execution thread", len(VLM_CALLS) == 1 and VLM_CALLS[0]["thread"] == "exec-v1", VLM_CALLS)
+    for _ in range(100):
+        if mesh_calls:
+            break
+        await asyncio.sleep(0.02)
+    check("3D mesh built once during the pause", len(mesh_calls) == 1, mesh_calls)
+    rm = await client.get("/camera_adjust/mesh/v1")
+    check("GET /camera_adjust/mesh/{node_id} serves CMSH bytes", rm.status == 200 and (await rm.read())[:4] == b"CMSH", rm.status)
 
-    # live preview gets a depth map
-    await client.post("/camera_adjust/render_preview", json={"node_id": "v1", "request_id": "a1", "yaw": -92, "pitch": 0, "zoom": 0, "prompt": ""})
-    p1 = await wait_latest("v1", "a1")
-    check("live preview payload includes depth_b64 PNG",
-          p1 is not None and p1.get("kind") == "render" and str(p1.get("depth_b64", "")).startswith("data:image/png;base64,"),
-          {k: (v[:30] if isinstance(v, str) else v) for k, v in (p1 or {}).items()})
-    check("empty prompt box -> server builds scene-aware rear prompt from the VLM card",
-          RENDER_CALLS and RENDER_CALLS[-1]["prompt"].startswith("Rear three-quarter view from behind and to the left"),
-          RENDER_CALLS[-1]["prompt"][:100] if RENDER_CALLS else None)
-    check("first preview uses image1=draft only", torch.equal(RENDER_CALLS[-1]["image1"], image) and RENDER_CALLS[-1]["image2"] is None)
-    ready = [p for e, p in EVENTS if e == "camera_adjust.preview_ready"]
-    check("preview_ready websocket event carries depth_b64", ready and ready[-1].get("depth_b64", "").startswith("data:image/png"))
-
-    # pin
-    r = await client.post("/camera_adjust/pin_preview", json={"node_id": "v1", "pin": True})
-    d = await r.json()
-    pinned_tensor = nodes._node_states["v1"].get("pinned_image")
-    check("POST pin_preview pins latest preview tensor", r.status == 200 and d.get("pinned") is True and pinned_tensor is not None
-          and d.get("meta", {}).get("yaw") == -92, d)
-
-    await client.post("/camera_adjust/render_preview", json={"node_id": "v1", "request_id": "a2", "yaw": -110, "pitch": 10, "zoom": 0, "prompt": "nudge"})
-    p2 = await wait_latest("v1", "a2")
-    c = RENDER_CALLS[-1]
-    check("after pin, next preview passes image1=draft AND image2=pinned",
-          p2 is not None and torch.equal(c["image1"], image) and c["image2"] is not None and torch.equal(c["image2"], pinned_tensor) and p2.get("pinned_reference") is True,
-          {"image2_matches_pinned": c["image2"] is not None and torch.equal(c["image2"], pinned_tensor), "pinned_reference": (p2 or {}).get("pinned_reference"), "calls": len(RENDER_CALLS)})
-
-    # cache respects pin state
-    r = await client.post("/camera_adjust/render_preview", json={"node_id": "v1", "request_id": "a3", "yaw": -110, "pitch": 10, "zoom": 0, "prompt": "nudge"})
-    d = await r.json()
-    check("cached pinned preview returned without private tensor fields", d.get("status") == "cached" and not any(k.startswith("_") for k in d), list(d.keys()))
-
-    # unpin
-    r = await client.post("/camera_adjust/pin_preview", json={"node_id": "v1", "pin": False})
-    d = await r.json()
-    check("unpin clears pinned image", d.get("pinned") is False and nodes._node_states["v1"].get("pinned_image") is None, d)
-    before = len(RENDER_CALLS)
-    await client.post("/camera_adjust/render_preview", json={"node_id": "v1", "request_id": "a4", "yaw": -110, "pitch": 10, "zoom": 0, "prompt": "nudge"})
-    p4 = await wait_latest("v1", "a4")
-    check("after unpin, preview renders again with image1 only (pin-aware cache)",
-          p4 is not None and len(RENDER_CALLS) == before + 1 and RENDER_CALLS[-1]["image2"] is None,
-          {"status_kind": (p4 or {}).get("kind"), "calls": len(RENDER_CALLS) - before})
-
-    # re-pin, then Play with manual orientation override
-    await client.post("/camera_adjust/pin_preview", json={"node_id": "v1", "pin": True})
     r = await client.post("/camera_adjust/resume", json={"node_id": "v1", "horizontal": -92, "vertical": 0, "zoom": 0,
                                                      "custom_prompt_edited": False, "draft_orientation": "front_angled_right"})
     th.join(timeout=5)
     out = holder.get("out")
     check("Play with draft_orientation builds scene-aware rear prompt",
-          out is not None and out[4] == 2 and out[3].startswith("Rear three-quarter view from behind and to the left"), out[3][:100] if out else holder.get("exc"))
-    check("outputs are 6 values with denoise=1.0", out is not None and len(out) == 6 and abs(out[5] - 1.0) < 1e-6)
+          out is not None and out[3] == 2 and out[2].startswith("Rear three-quarter view from behind and to the left"), out[2][:100] if out else holder.get("exc"))
+    check("outputs are 4 values", out is not None and len(out) == 4, None if out is None else len(out))
+    rs = await client.get("/camera_adjust/state", params={"node_id": "v1"})
+    st_after = await rs.json()
+    check("cached state after resume is JSON and reports the mesh",
+          rs.status == 200 and st_after.get("has_cached_scene") is True and st_after["last_scene"].get("has_mesh") is True
+          and "mesh_bytes" not in st_after["last_scene"], st_after.get("last_scene"))
 
-    # Play override to relative
     EVENTS.clear()
-    th, holder = await start_exec("v2", model=object(), clip=FakeClip(), vae=FakeVAE(), scene_prompt="car")
+    th, holder = await start_exec("v2", scene_prompt="car")
     await wait_card("v2")
     await client.post("/camera_adjust/resume", json={"node_id": "v2", "horizontal": -92, "vertical": 0, "zoom": 0, "draft_orientation": "relative"})
     th.join(timeout=5)
     out = holder.get("out")
-    check("Play with draft_orientation=relative keeps relative phrasing", out is not None and out[3].startswith("Orbit the camera a quarter turn to the left"), out[3][:80] if out else holder.get("exc"))
+    check("Play with draft_orientation=relative keeps relative phrasing", out is not None and out[2].startswith("Orbit the camera a quarter turn to the left"), out[2][:80] if out else holder.get("exc"))
 
-    # pin without preview
-    th, holder = await start_exec("v3", model=object(), clip=FakeClip(), vae=FakeVAE())
-    r = await client.post("/camera_adjust/pin_preview", json={"node_id": "v3", "pin": True})
-    d = await r.json()
-    check("pin before any preview -> no_preview", d.get("status") == "no_preview" and d.get("pinned") is False, d)
+    th, holder = await start_exec("v3")
     await client.post("/camera_adjust/resume", json={"node_id": "v3", "skipped": True})
     th.join(timeout=5)
-    r = await client.post("/camera_adjust/pin_preview", json={"node_id": "v3", "pin": True})
-    check("pin after resume -> 404", r.status == 404)
+    out = holder.get("out")
+    check("Skip returns switch_index=1 and 4 outputs", out is not None and len(out) == 4 and out[3] == 1, None if out is None else (len(out), out[3]))
 
-    # VLM off
     VLM_CALLS.clear(); EVENTS.clear()
-    th, holder = await start_exec("v4", model=object(), clip=FakeClip(), vae=FakeVAE(), vlm_mode="Off")
+    th, holder = await start_exec("v4", vlm_mode="Off")
     await asyncio.sleep(0.4)
     wp = [p for e, p in EVENTS if e == "camera_adjust.waiting"][-1]
     check("vlm_mode Off: no VLM call, vlm_status off", len(VLM_CALLS) == 0 and wp.get("vlm_status") == "off", wp.get("vlm_status"))
     await client.post("/camera_adjust/resume", json={"node_id": "v4", "skipped": True})
     th.join(timeout=5)
 
-    # depth off -> no preview depth
     DEPTH_CALLS.clear()
-    th, holder = await start_exec("v5", model=object(), clip=FakeClip(), vae=FakeVAE(), depth_mode="Off (2.5D Only)", vlm_mode="Off")
-    await client.post("/camera_adjust/render_preview", json={"node_id": "v5", "request_id": "d1", "yaw": 60, "pitch": 0, "zoom": 0, "prompt": "x"})
-    p = await wait_latest("v5", "d1")
-    check("depth Off: preview has empty depth_b64 and no depth estimation", p is not None and p.get("depth_b64") == "" and len(DEPTH_CALLS) == 0,
-          {"depth_b64": (p or {}).get("depth_b64"), "depth_calls": len(DEPTH_CALLS)})
+    th, holder = await start_exec("v5", depth_mode="Off (2.5D Only)", vlm_mode="Off")
+    await asyncio.sleep(0.3)
+    check("legacy depth_mode Off (2.5D Only): no depth estimation", len(DEPTH_CALLS) == 0, DEPTH_CALLS)
     await client.post("/camera_adjust/resume", json={"node_id": "v5", "skipped": True})
     th.join(timeout=5)
+    out = holder.get("out")
+    check("depth Off skip returns a zero depth_map", out is not None and float(out[1].abs().max()) == 0.0, None if out is None else float(out[1].abs().max()))
 
     await client.close()
+    nodes.clear_scene_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -601,6 +582,7 @@ def test_mocked_llama():
     # use the real function from the module source (we replaced the attribute with a fake earlier)
     import importlib
     real = importlib.reload(vlm_utils)
+    real._try_builtin_transformers = lambda *a, **k: None
     img = torch.rand(1, 576, 1024, 3)
     card = real.analyze_draft_viewpoint(img, scene_prompt="car", mode="Auto (Fastest Local QwenVL)", root=root)
     h = created["handlers"][-1]
@@ -608,8 +590,9 @@ def test_mocked_llama():
     check("4B Qwen3.5 uses Qwen35ChatHandler(enable_thinking=False)",
           h.kind == "Qwen35" and h.kw.get("enable_thinking") is False and h.kw.get("clip_model_path", "").endswith("BF16.gguf"), (h.kind, h.kw))
     check("VLM objects closed/unloaded after analysis", created["closed"] >= 2, created["closed"])
-    card9 = real.analyze_draft_viewpoint(img, mode="Prefer 9B (Higher Accuracy)", root=root)
-    check("Prefer 9B loads the 9B model", created["llamas"][-1].model_path.endswith("Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf") and card9 is not None)
+    card_legacy = real.analyze_draft_viewpoint(img, mode="Prefer 9B (Higher Accuracy)", root=root)
+    check("legacy Prefer 9B normalizes to Auto (On) and still returns a card", card_legacy is not None and real.normalize_vlm_mode("Prefer 9B (Higher Accuracy)") == "Auto (On)")
+    check("legacy Auto (Fastest Local QwenVL) normalizes to Auto (On)", real.normalize_vlm_mode("Auto (Fastest Local QwenVL)") == "Auto (On)")
     fail_gpu["on"] = True
     card_cpu = real.analyze_draft_viewpoint(img, root=root)
     check("GPU OOM falls back to n_gpu_layers=0", card_cpu is not None and created["llamas"][-1].n_gpu_layers == 0)
@@ -622,7 +605,7 @@ def test_mocked_llama():
 # 6. Static checks
 # ---------------------------------------------------------------------------
 def test_static():
-    for fn in ("nodes.py", "vlm_utils.py", "prerender_utils.py", "depth_utils.py", "__init__.py"):
+    for fn in ("nodes.py", "vlm_utils.py", "mesh_utils.py", "depth_utils.py", "__init__.py"):
         try:
             py_compile.compile(os.path.join(PACK, fn), doraise=True)
             ok = True
@@ -634,30 +617,42 @@ def test_static():
     check("node --check camera_adjust.js", proc.returncode == 0, proc.stderr[-400:])
     js = open(os.path.join(PACK, "web", "js", "camera_adjust.js"), encoding="utf-8").read()
     import re
-    shaders = re.findall(r"SHADER_SRC = `\n(.*?)`", js, re.S)
+    shaders = re.findall(r"MESH_(?:VERTEX|FRAGMENT)_SHADER = `(.*?)`", js, re.S)
     pre = "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif"
     check("shaders keep shared ANGLE precision preamble (%d)" % len(shaders), len(shaders) >= 2 and all(s.startswith(pre) for s in shaders))
-    check("JS has Pin as Base + draft orientation dropdown + pin route", "Pin as Base" in js and "draft-orientation" in js and "/camera_adjust/pin_preview" in js)
-    check("Reset clears preview + pin", "function resetCameraToDraft" in js and "resetLivePreview();" in js)
+    check("JS keeps draft orientation dropdown and drops Pin as Base", "draft-orientation" in js and "Pin as Base" not in js and "/camera_adjust/pin_preview" not in js)
+    check("Reset helper still exists", "function resetCameraToDraft" in js)
+    check("removed preview/SHARP/3D Ref UI is gone", not any(t in js for t in ("GaussianSplatRenderer", "render-preview", "pin-base", "3D Denoise", "/camera_adjust/render_preview")))
 
-    wf = json.load(open(os.path.join(PACK, "examples", "krea2_camera_adjust_workflow.json"), encoding="utf-8"))
-    check("workflow has 34 links (3DGS VAEEncode + denoise)", len(wf["links"]) == 34, len(wf["links"]))
+    wf_path = os.path.join(PACK, "examples", "krea2_camera_adjust_depth_lora_workflow.json")
+    wf = json.load(open(wf_path, encoding="utf-8"))
+    check("old example workflows removed", not os.path.exists(os.path.join(PACK, "examples", "krea2_camera_adjust_workflow.json"))
+          and not os.path.exists(os.path.join(PACK, "examples", "krea2_camera_adjust_3dgs_workflow.json"))
+          and not os.path.exists(os.path.join(PACK, "examples", "krea2_camera_adjust_3dgs_depth_lora_workflow.json")))
     by_id = {n["id"]: n for n in wf["nodes"]}
     errors = []
-    for lid, oid, oslot, tid, tslot, ltype in wf["links"]:
+    for link in wf["links"]:
+        lid, oid, oslot, tid, tslot, ltype = link[:6]
         o, t = by_id.get(oid), by_id.get(tid)
         if o is None or t is None:
-            errors.append(lid)
+            errors.append((lid, "missing node"))
+            continue
+        if oslot >= len(o.get("outputs") or []) or tslot >= len(t.get("inputs") or []):
+            errors.append((lid, "slot out of range", oslot, tslot))
             continue
         if lid not in (o["outputs"][oslot].get("links") or []) or t["inputs"][tslot].get("link") != lid:
-            errors.append(lid)
-    check("workflow links consistent", not errors, errors)
+            errors.append((lid, "link mismatch"))
+    check("depth-lora workflow links consistent and in range", not errors, errors)
     cam = next(n for n in wf["nodes"] if n["type"] == "InteractiveCameraAdjust")
-    check("workflow widgets have vlm_mode Auto and preview_3d_mode",
-          cam["widgets_values"] == ["Always Pause", "Auto (Depth Anything V2 Small)", "Universal Edit (Preserve Scene)", "Auto on Release", 3, 384, "Auto (Fastest Local QwenVL)", "3DGS (SHARP)", "Auto"],
+    check("camera node widgets match the clean interface",
+          cam["widgets_values"] == ["Always Pause", "Auto (Depth Anything V2 Small)", "Universal Edit (Preserve Scene)", "Auto (On)", "Auto"],
           cam["widgets_values"])
-    check("CLIPLoader krea2 + Style Ref LoRA bypassed", next(n for n in wf["nodes"] if n["type"] == "CLIPLoader")["widgets_values"][1] == "krea2" and by_id[2]["mode"] == 4)
-
+    names = [o["name"] for o in cam["outputs"]]
+    check("camera node outputs are image, depth_map, camera_prompt, switch_index", names == ["image", "depth_map", "camera_prompt", "switch_index"], names)
+    cam_links = [lk for lk in wf["links"] if lk[1] == cam["id"]]
+    check("depth_map leaves slot 1 and camera_prompt leaves slot 2",
+          any(lk[2] == 1 for lk in cam_links) and any(lk[2] == 2 for lk in cam_links)
+          and all(lk[2] < 4 for lk in cam_links), [(lk[0], lk[2]) for lk in cam_links])
 
 
 # ---------------------------------------------------------------------------
@@ -806,78 +801,6 @@ def test_transformers_vlm_and_selector():
 
 
 
-# ---------------------------------------------------------------------------
-# 7. 3D Ref prompt preserves full user scene_prompt (strips only camera conflicts)
-# ---------------------------------------------------------------------------
-def test_3dref_preserves_scene_prompt():
-    full_sp = (
-        "Shot description:\n"
-        "slightly low angle, 16:9 cyberpunk landscape, full body of the girl uncropped, sleek sports car in the foreground, expansive megacity in the background.\n"
-        "Girl description:\n"
-        "24-year-old East Asian woman with short neon-pink hair, glowing cyan cybernetic eyes, chrome facial implants along the cheekbones, black bodysuit with neon green piping, cropped holographic jacket, slight smirk.\n"
-        "Environment description:\n"
-        "sprawling nighttime megacity, holographic billboards, heavy rain, electric blue and magenta neon palette.\n"
-        "Action description:\n"
-        "leaning casually against the hood of a sleek black cyberpunk sports car with glowing blue underglow, gazing out over the city.\n"
-        "Quality and style:\n"
-        "masterpiece, ultra detailed, hyperrealistic cyberpunk aesthetic, volumetric god rays."
-    )
-    card_with_summary = {
-        "subject": "cyberpunk woman",
-        "draft_orientation": "profile_facing_right",
-        "style_summary": "short one-line VLM summary",
-    }
-    p_full = nodes.build_3dref_prompt(full_sp, scene_card=card_with_summary, prompt_style="Universal Edit (Preserve Scene)")
-    check("3D Ref preserves full multi-section scene_prompt even when VLM style_summary exists",
-          p_full.startswith(nodes.REF3D_FAITHFUL_BASE_PROMPT + "\n\n")
-          and "slightly low angle" not in p_full.lower()
-          and "Girl description:" in p_full
-          and "glowing cyan cybernetic eyes" in p_full
-          and "slight smirk" in p_full
-          and "Environment description:" in p_full
-          and "Action description:" in p_full
-          and "Quality and style:" in p_full
-          and "short one-line VLM summary" not in p_full,
-          p_full)
-    p_fb = nodes.build_3dref_prompt("", scene_card=card_with_summary, prompt_style="Universal Edit (Preserve Scene)")
-    check("3D Ref falls back to style_summary only when scene_prompt is empty",
-          p_fb == nodes.REF3D_FAITHFUL_BASE_PROMPT + "\n\nStyle & environment details: short one-line VLM summary.",
-          p_fb)
-    p_short = nodes.build_3dref_prompt(full_sp, scene_card=card_with_summary, prompt_style="Camera Only (Short)")
-    check("3D Ref Camera Only (Short) returns base prompt only",
-          p_short == nodes.REF3D_FAITHFUL_BASE_PROMPT, p_short)
-    p_only_conflict = nodes.build_3dref_prompt("slightly low angle", scene_card=card_with_summary, prompt_style="Universal Edit (Preserve Scene)")
-    check("3D Ref falls back to style_summary if scene_prompt becomes empty after conflict strip",
-          p_only_conflict == p_fb, p_only_conflict)
-
-    # Exact Python <-> JS parity
-    cases = [
-        (full_sp, card_with_summary, "Universal Edit (Preserve Scene)"),
-        ("", card_with_summary, "Universal Edit (Preserve Scene)"),
-        ("slightly low angle", card_with_summary, "Universal Edit (Preserve Scene)"),
-        ("", None, "Universal Edit (Preserve Scene)"),
-        (full_sp, card_with_summary, "Camera Only (Short)"),
-    ]
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    js_code = (
-        "const fs = require('fs');\n"
-        "const src = fs.readFileSync('web/js/camera_adjust.js', 'utf8');\n"
-        "const s = src.indexOf('const YAW_EPS');\n"
-        "const e = src.indexOf('// WebGL Shader Sources');\n"
-        "const fn = new Function(src.slice(s, e) + '; return build3dRefPrompt;')();\n"
-        "const cases = " + json.dumps(cases) + ";\n"
-        "console.log(JSON.stringify(cases.map(c => fn(c[0], c[1], c[2]))));\n"
-    )
-    proc = subprocess.run(["node", "-e", js_code], cwd=repo_root, capture_output=True, text=True)
-    js_out = json.loads(proc.stdout) if proc.returncode == 0 else []
-    mism = []
-    for c, jp in zip(cases, js_out):
-        pp = nodes.build_3dref_prompt(c[0], c[1], c[2])
-        if pp != jp:
-            mism.append((c[2], pp, jp))
-    check("3D Ref prompt exact Python <-> JS parity (5 cases)",
-          proc.returncode == 0 and not mism, mism[:1] if mism else proc.stderr)
-
 if __name__ == "__main__":
     test_discovery()
     test_parsing()
@@ -886,7 +809,6 @@ if __name__ == "__main__":
     test_mocked_llama()
     test_static()
     test_transformers_vlm_and_selector()
-    test_3dref_preserves_scene_prompt()
     failed = [r for r in RESULTS if not r[1]]
     print("\n%d/%d checks passed" % (len(RESULTS) - len(failed), len(RESULTS)))
     shutil.rmtree(_tmp, ignore_errors=True)

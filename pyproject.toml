@@ -1,15 +1,17 @@
 [project]
 name = "comfyui-camera-adjust"
-version = "0.2.0"
-description = "Interactive 3D camera-angle adjustment node for ComfyUI with real-time WebGL 1.0 3D Gaussian Splatting (Apple SHARP), 2.5D depth fallback, click-to-set 3D anchor & pan, hole-filled 3D Ref transfer + VAE init-latent, Live Preview, and built-in zero-compile VLM (Qwen2.5-VL-3B-Instruct) with local HF/GGUF model selection."
+version = "0.3.0"
+description = "Interactive camera-angle adjustment node for ComfyUI: pause after Pass 1, orbit a low-poly 3D mesh (Hunyuan3D-2 Turbo, auto-downloaded) in a WebGL 1.0 viewport, export the rotated Z-buffer depth map for Depth Control LoRA, and let a local VLM write the Pass 2 prompt from the rotated 3D view."
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [
-    "timm>=1.0.0",
     "scipy>=1.10.0",
     "transformers>=4.49.0",
     "accelerate>=0.30.0",
     "huggingface_hub>=0.23.0",
+    "scikit-image>=0.22.0",
+    "rembg>=2.0.50",
+    "onnxruntime>=1.16.0",
 ]
 
 [project.urls]

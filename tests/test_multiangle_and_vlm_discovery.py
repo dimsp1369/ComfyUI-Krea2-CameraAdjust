@@ -1,7 +1,7 @@
 """Unit tests for Fix 1 (multi-angle Pass 2 LRU cache + one-shot pending angle)
 and Fix 2 (recursive VLM GGUF/mmproj + HF discovery under models/LLM/).
 
-Usage: SHARP_NO_DOWNLOAD=1 VLM_NO_DOWNLOAD=1 python tests/test_multiangle_and_vlm_discovery.py
+Usage: VLM_NO_DOWNLOAD=1 python tests/test_multiangle_and_vlm_discovery.py
 """
 import asyncio
 import base64
@@ -21,7 +21,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
-os.environ["SHARP_NO_DOWNLOAD"] = "1"
 os.environ["VLM_NO_DOWNLOAD"] = "1"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,16 +77,16 @@ def _make_rgb_rgba_b64(rgb=(40, 160, 220)):
 
 def test_lru_cache_and_pending_angle(pkg, ps, events):
     nodes_mod = sys.modules[f"{pkg.__name__}.nodes"]
-    sharp_mod = sys.modules[f"{pkg.__name__}.sharp_utils"]
+    mesh_mod = sys.modules[f"{pkg.__name__}.mesh_utils"]
     vlm_mod = sys.modules[f"{pkg.__name__}.vlm_utils"]
     nodes_mod.clear_scene_cache()
 
     depth_calls = []
-    sharp_calls = []
+    mesh_calls = []
     vlm_calls = []
 
     orig_resolve_depth = nodes_mod.resolve_depth_map
-    orig_predict_splat = sharp_mod.predict_splat
+    orig_predict_mesh = mesh_mod.predict_lowpoly_mesh
     orig_analyze_vlm = vlm_mod.analyze_draft_viewpoint
 
     def _fake_depth(image, depth_mode, external_depth=None):
@@ -95,21 +94,14 @@ def test_lru_cache_and_pending_angle(pkg, ps, events):
         d = torch.linspace(0.1, 0.9, image.shape[1]).view(1, -1, 1, 1).expand(1, image.shape[1], image.shape[2], 3).contiguous()
         return d, "auto"
 
-    def _fake_splat(image):
-        sharp_calls.append(1)
+    def _fake_mesh(image, progress_cb=None, **kwargs):
+        mesh_calls.append(1)
+        import numpy as np
+        verts = np.array([[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]], dtype=np.float32)
+        faces = np.array([[0, 1, 2]], dtype=np.uint32)
         return {
-            "splat_bytes": b"SPLAT" * 64,
-            "splat_count": 10,
-            "total_count": 20,
-            "bytes_size": 320,
-            "width": int(image.shape[2]),
-            "height": int(image.shape[1]),
-            "focal_px": 100.0,
-            "pivot_z": 3.5,
-            "dtype": "fp16",
-            "inference_s": 0.4,
-            "total_s": 0.8,
-            "peak_vram_gb": 4.2,
+            "mesh_bytes": mesh_mod.pack_cmsh(verts, np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (3, 1)), faces),
+            "mesh_meta": {"mesh_vertex_count": 3, "mesh_face_count": 1},
         }
 
     def _fake_vlm(image_tensor, scene_prompt="", mode="", root=None, vlm_model="Auto"):
@@ -127,21 +119,23 @@ def test_lru_cache_and_pending_angle(pkg, ps, events):
         }
 
     nodes_mod.resolve_depth_map = _fake_depth
-    sharp_mod.predict_splat = _fake_splat
+    mesh_mod.predict_lowpoly_mesh = _fake_mesh
     vlm_mod.analyze_draft_viewpoint = _fake_vlm
+    orig_gen_prompt = vlm_mod.generate_prompt_from_3d_view
+    # Post-angle auto VLM prompt is covered in test_vlm_3d_prompt.py; keep this suite offline.
+    vlm_mod.generate_prompt_from_3d_view = lambda *a, **k: {"ok": False, "error": "stubbed in test"}
 
     img1 = torch.full((1, 64, 64, 3), 0.2)
     img2 = torch.full((1, 64, 64, 3), 0.5)
     img3 = torch.full((1, 64, 64, 3), 0.8)
     depth_b64 = _make_depth_b64()
-    ref_b64 = _make_rgb_rgba_b64((20, 180, 240))
 
     async def _run():
         app = web.Application()
         app.add_routes(ps.routes)
         node = nodes_mod.InteractiveCameraAdjust()
         async with TestClient(TestServer(app)) as client:
-            # 1. First execution pauses, runs depth + SHARP + VLM once
+            # 1. First execution pauses, runs depth + 3D mesh + VLM once
             out_box = {}
             events.clear()
 
@@ -151,8 +145,7 @@ def test_lru_cache_and_pending_angle(pkg, ps, events):
                     pause_mode="Always Pause",
                     depth_mode="Auto (Depth Anything V2 Small)",
                     vlm_mode="Auto (Fastest Local QwenVL)",
-                    preview_3d_mode="3DGS (SHARP)",
-                    scene_prompt="red sports car",
+                                        scene_prompt="red sports car",
                     node_id="101",
                 )
 
@@ -160,30 +153,30 @@ def test_lru_cache_and_pending_angle(pkg, ps, events):
             t1.start()
             deadline = time.time() + 5.0
             while time.time() < deadline:
-                if len(sharp_calls) == 1 and len(vlm_calls) == 1:
+                if len(mesh_calls) == 1 and len(vlm_calls) == 1:
                     break
                 await asyncio.sleep(0.03)
-            assert len(depth_calls) == 1 and len(sharp_calls) == 1 and len(vlm_calls) == 1, (depth_calls, sharp_calls, vlm_calls)
+            assert len(depth_calls) == 1 and len(mesh_calls) == 1 and len(vlm_calls) == 1, (depth_calls, mesh_calls, vlm_calls)
             await asyncio.sleep(0.05)
 
             rr = await client.post("/camera_adjust/resume", json={
                 "node_id": "101", "horizontal": 30.0, "vertical": 0.0, "zoom": 0.0,
-                "use_3d_ref": False, "depth_capture_b64": depth_b64,
+"depth_capture_b64": depth_b64,
             })
             assert rr.status == 200
             t1.join(timeout=3.0)
             assert not t1.is_alive()
-            assert out_box["r1"][4] == 2
+            assert out_box["r1"][3] == 2
 
             # State endpoint shows cached scene metadata and no pending angle
             rs = await client.get("/camera_adjust/state?node_id=101")
             st = await rs.json()
             assert st["waiting"] is False and st["has_cached_scene"] is True
             assert st["has_pending_angle"] is False
-            assert st["last_scene"]["has_splat"] is True
+            assert st["last_scene"]["has_mesh"] is True
             assert st["last_scene"]["scene_card"]["subject"] == "red sports car"
 
-            # 2. Set one-shot pending angle using alias field names (yaw/pitch/denoise/camera_prompt/ref_capture_b64)
+            # 2. Set one-shot pending angle using alias field names (yaw/pitch/camera_prompt)
             sp = await client.post("/camera_adjust/set_pending_angle", json={
                 "node_id": "101",
                 "yaw": -45.0,
@@ -191,10 +184,7 @@ def test_lru_cache_and_pending_angle(pkg, ps, events):
                 "zoom": 5.0,
                 "pan_x": 0.0,
                 "pan_y": 0.0,
-                "denoise": 0.68,
                 "camera_prompt": "Custom cached angle prompt",
-                "use_3d_ref": True,
-                "ref_capture_b64": ref_b64,
                 "depth_capture_b64": depth_b64,
                 "skip": False,
             })
@@ -209,30 +199,28 @@ def test_lru_cache_and_pending_angle(pkg, ps, events):
                 pause_mode="Always Pause",
                 depth_mode="Auto (Depth Anything V2 Small)",
                 vlm_mode="Auto (Fastest Local QwenVL)",
-                preview_3d_mode="3DGS (SHARP)",
-                scene_prompt="red sports car",
+                                scene_prompt="red sports car",
                 node_id="101",
             )
             elapsed = time.perf_counter() - t0
             assert elapsed < 1.0, f"Pending angle replay should not block, took {elapsed:.2f}s"
-            assert len(depth_calls) == 1 and len(sharp_calls) == 1 and len(vlm_calls) == 1, (
-                "Cache miss! Re-ran heavy stages:", depth_calls, sharp_calls, vlm_calls
+            assert len(depth_calls) == 1 and len(mesh_calls) == 1 and len(vlm_calls) == 1, (
+                "Cache miss! Re-ran heavy stages:", depth_calls, mesh_calls, vlm_calls
             )
-            assert r2[3] == "Custom cached angle prompt", r2[3]
-            assert r2[4] == 2
-            assert abs(r2[5] - 0.68) < 1e-4, r2[5]
-            assert torch.allclose(r2[1], img1, atol=1e-5)  # ref swap: slot 1 = draft
-            assert float(r2[2][:, 10:20, 4:16, :].mean()) > 0.85  # slot 2 = rotated 3DGS depth
+            assert len(r2) == 4, len(r2)
+            assert r2[2] == "Custom cached angle prompt", r2[2]
+            assert r2[3] == 2
+            assert torch.allclose(r2[0], img1, atol=1e-5)  # slot 0 = draft
+            assert float(r2[1][:, 10:20, 4:16, :].mean()) > 0.85  # slot 1 = rotated mesh Z-buffer depth
 
-            # 3. One-shot consumed: subsequent normal Run MUST pause again (while still skipping depth/SHARP/VLM!)
+            # 3. One-shot consumed: subsequent normal Run MUST pause again (while still skipping depth/mesh/VLM!)
             def _w3():
                 out_box["r3"] = node.execute(
                     image=img1,
                     pause_mode="Always Pause",
                     depth_mode="Auto (Depth Anything V2 Small)",
                     vlm_mode="Auto (Fastest Local QwenVL)",
-                    preview_3d_mode="3DGS (SHARP)",
-                    scene_prompt="red sports car",
+                                        scene_prompt="red sports car",
                     node_id="101",
                 )
 
@@ -240,10 +228,10 @@ def test_lru_cache_and_pending_angle(pkg, ps, events):
             t3.start()
             await asyncio.sleep(0.15)
             assert t3.is_alive(), "Normal Run after one-shot replay MUST pause!"
-            assert len(depth_calls) == 1 and len(sharp_calls) == 1 and len(vlm_calls) == 1
+            assert len(depth_calls) == 1 and len(mesh_calls) == 1 and len(vlm_calls) == 1
             rs2 = await client.get("/camera_adjust/state?node_id=101")
             st2 = await rs2.json()
-            assert st2["waiting"] is True and st2["splat_ready"] is True
+            assert st2["waiting"] is True and st2["mesh_ready"] is True
             await client.post("/camera_adjust/resume", json={"node_id": "101", "skipped": True})
             t3.join(timeout=3.0)
             assert not t3.is_alive()
@@ -254,7 +242,7 @@ def test_lru_cache_and_pending_angle(pkg, ps, events):
                 node.execute(
                     image=im, pause_mode="Always Pause",
                     depth_mode="Auto (Depth Anything V2 Small)", vlm_mode="Off",
-                    preview_3d_mode="2.5D Depth", scene_prompt=f"p{idx}", node_id="101",
+scene_prompt=f"p{idx}", node_id="101",
                 )
             with nodes_mod._state_lock:
                 assert len(nodes_mod._scene_cache) == 2, len(nodes_mod._scene_cache)
@@ -263,8 +251,9 @@ def test_lru_cache_and_pending_angle(pkg, ps, events):
         asyncio.run(_run())
     finally:
         nodes_mod.resolve_depth_map = orig_resolve_depth
-        sharp_mod.predict_splat = orig_predict_splat
+        mesh_mod.predict_lowpoly_mesh = orig_predict_mesh
         vlm_mod.analyze_draft_viewpoint = orig_analyze_vlm
+        vlm_mod.generate_prompt_from_3d_view = orig_gen_prompt
         nodes_mod.clear_scene_cache()
 
     print("PASS: test_lru_cache_and_pending_angle")

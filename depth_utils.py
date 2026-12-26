@@ -238,7 +238,7 @@ def resolve_depth_map(
     target_h = int(image.shape[1]) if image.ndim == 4 else int(image.shape[0])
     target_w = int(image.shape[2]) if image.ndim == 4 else int(image.shape[1])
 
-    if depth_mode == "Off (2.5D Only)":
+    if str(depth_mode or "").strip().lower().startswith("off"):  # "Off" (legacy: "Off (2.5D Only)")
         return None, "off"
 
     if depth_mode == "External depth_map":

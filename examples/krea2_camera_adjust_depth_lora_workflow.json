@@ -145,7 +145,6 @@
           "type": "MODEL",
           "links": [
             7,
-            16,
             20
           ]
         }
@@ -183,7 +182,6 @@
           "type": "CLIP",
           "links": [
             4,
-            17,
             26
           ]
         }
@@ -220,7 +218,6 @@
           "type": "VAE",
           "links": [
             12,
-            18,
             22,
             27,
             35
@@ -528,8 +525,8 @@
         60
       ],
       "size": [
-        520,
-        860
+        500,
+        810
       ],
       "flags": {},
       "order": 12,
@@ -551,24 +548,10 @@
           "link": 15
         },
         {
-          "name": "model",
-          "type": "MODEL",
-          "link": 16
-        },
-        {
-          "name": "clip",
-          "type": "CLIP",
-          "link": 17
-        },
-        {
-          "name": "vae",
-          "type": "VAE",
-          "link": 18
-        },
-        {
-          "name": "negative",
-          "type": "CONDITIONING",
-          "link": null
+          "name": "mesh",
+          "type": "MESH",
+          "link": null,
+          "shape": 7
         }
       ],
       "outputs": [
@@ -578,11 +561,6 @@
           "links": [
             28
           ]
-        },
-        {
-          "name": "preview_image",
-          "type": "IMAGE",
-          "links": []
         },
         {
           "name": "depth_map",
@@ -603,14 +581,9 @@
           "name": "switch_index",
           "type": "INT",
           "links": []
-        },
-        {
-          "name": "denoise",
-          "type": "FLOAT",
-          "links": []
         }
       ],
-      "title": "Interactive Camera Adjust",
+      "title": "Interactive 3D Camera Adjust",
       "properties": {
         "Node name for S&R": "InteractiveCameraAdjust"
       },
@@ -618,11 +591,7 @@
         "Always Pause",
         "Auto (Depth Anything V2 Small)",
         "Universal Edit (Preserve Scene)",
-        "Auto on Release",
-        3,
-        384,
-        "Auto (Fastest Local QwenVL)",
-        "3DGS (SHARP)",
+        "Auto (On)",
         "Auto"
       ]
     },
@@ -648,7 +617,7 @@
         }
       ],
       "outputs": [],
-      "title": "Rotated 3DGS Depth (near=white)",
+      "title": "Rotated 3D Mesh Depth (near=white)",
       "properties": {
         "Node name for S&R": "PreviewImage"
       }
@@ -943,7 +912,7 @@
           "links": []
         }
       ],
-      "title": "Krea2 Control Image Encode (3DGS Depth)",
+      "title": "Krea2 Control Image Encode (3D Mesh Depth)",
       "widgets_values": [
         "match_latent_size",
         "bicubic",
@@ -1158,7 +1127,7 @@
       "title": "How to Use / Depth Control LoRA",
       "properties": {},
       "widgets_values": [
-        "HOW TO USE — Krea 2 + 3DGS Rotated Depth Control LoRA\n1. IMPORTANT: Toggle '3D Ref: Off' inside Interactive Camera Adjust for this Depth LoRA workflow!\n   - With '3D Ref: Off', Node 13.image (slot 0) sends the crisp original Pass 1 draft as Image 1,\n     and Node 13.camera_prompt describes the rotation relative to Image 1 (no Image 2 needed).\n2. Whenever 3DGS (SHARP) is active and you move the camera, Play ALWAYS exports the hole-filled\n   rotated inverse-depth map (near = white, far = black) on Node 13.depth_map (slot 2) — even with '3D Ref: Off'.\n3. Adjust 'Krea2ControlLoRALoader' strength (0.8 - 1.0) to tune how strictly Pass 2 follows the rotated 3DGS depth.\n4. Pass 2 KSampler runs from EmptySD3LatentImage at denoise = 1.0 (fresh crisp generation guided by Depth LoRA + Image 1).\n5. Check Node 14 ('Rotated 3DGS Depth') to inspect the exact depth map fed into Krea2ControlImageEncode.\nNote: If you also want RGB 3DGS init-latent guidance without Depth LoRA, use krea2_camera_adjust_3dgs_workflow.json."
+        "HOW TO USE — Krea 2 + rotated 3D Mesh Depth Control LoRA\n1. Queue the workflow: Pass 1 renders the draft, then Interactive 3D Camera Adjust pauses and builds a low-poly 3D mesh of the draft\n   with Hunyuan3D-2 Turbo (downloaded automatically into models/checkpoints/ on first use).\n2. Orbit the clay 3D mesh (drag), set Pitch / Zoom / Pan, optionally click Anchor (or Shift+click) to pivot around a point.\n3. Click '✨ VLM Prompt' to let the local VLM write the Pass 2 prompt from the draft and the rotated 3D view\n   (details not visible from the new angle, e.g. eyes or lips in a rear view, are removed). You can edit the text.\n4. Click Play. Node 13.image (slot 0) sends the crisp Pass 1 draft as Image 1, and Node 13.depth_map (slot 1) exports the\n   rotated mesh Z-buffer depth (near = white, far = black) into Krea2ControlImageEncode.\n5. Adjust 'Krea2ControlLoRALoader' strength (0.8 - 1.0) to tune how strictly Pass 2 follows the rotated depth.\n6. Pass 2 KSampler runs from EmptySD3LatentImage at denoise = 1.0 (fresh crisp generation guided by Depth LoRA + Image 1).\n7. After Play the node shows 'Ready (Cached)': change the angle and click '▶ Render Angle' to render more angles without re-running Pass 1.\n8. Check Node 14 ('Rotated 3D Mesh Depth') to inspect the exact depth map fed into Krea2ControlImageEncode."
       ]
     }
   ],
@@ -1284,33 +1253,9 @@
       "STRING"
     ],
     [
-      16,
-      4,
-      0,
-      13,
-      3,
-      "MODEL"
-    ],
-    [
-      17,
-      5,
-      0,
-      13,
-      4,
-      "CLIP"
-    ],
-    [
-      18,
-      6,
-      0,
-      13,
-      5,
-      "VAE"
-    ],
-    [
       19,
       13,
-      2,
+      1,
       14,
       0,
       "IMAGE"
@@ -1326,7 +1271,7 @@
     [
       21,
       13,
-      2,
+      1,
       23,
       0,
       "IMAGE"
@@ -1390,7 +1335,7 @@
     [
       29,
       13,
-      3,
+      2,
       15,
       5,
       "STRING"

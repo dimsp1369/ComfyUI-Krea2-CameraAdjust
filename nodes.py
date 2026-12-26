@@ -1,17 +1,20 @@
-"""InteractiveCameraAdjust — universal interactive camera-angle adjustment node for ComfyUI.
+"""InteractiveCameraAdjust — interactive camera-angle adjustment node for ComfyUI.
 
 Flow:
-  1. When execution reaches the node (and pause_mode is "Always Pause"), it optionally
-     estimates a depth map (Depth Anything V2 Small, external depth_map, or off for 2.5D).
-  2. It pushes a compact preview image (and optional grayscale depth PNG) plus the optional
-     scene_prompt to the frontend over WebSocket and waits on a threading.Event while
-     polling ComfyUI's interrupt flag.
-  3. The frontend renders a live 60 FPS WebGL 3D depth-parallax (or 2.5D fallback) viewport
-     with full ±180° Yaw / Pitch / Zoom / Depth sliders, mouse orbit drag, scroll zoom,
-     angle-zone badge, 3D orbit gizmo overlay, and an editable merged camera prompt box.
-  4. Clicking Play captures the pure WebGL shifted frame and POSTs camera parameters (plus
-     any manual prompt edit) to /camera_adjust/resume; Skip sends skipped=true (switch_index=1).
-  5. execute() unblocks and outputs (image, preview_image, depth_map, camera_prompt, switch_index).
+  1. When execution reaches the node (and pause_mode is "Always Pause"), it resolves the draft
+     depth map (Depth Anything V2 Small, an external depth_map, or off) and pushes the draft
+     image plus the optional scene_prompt to the frontend over WebSocket.
+  2. On the paused execution thread it builds a low-poly untextured 3D mesh of the draft with
+     Hunyuan3D-2 Turbo (downloaded automatically on first use) or converts an optional external
+     MESH input, and optionally runs a one-shot local VLM analysis of the draft.
+  3. The frontend shows the clay 3D mesh in a WebGL 1.0 viewport (Yaw / Pitch / Zoom / Pan X/Y,
+     raycast Anchor). "VLM Prompt" asks the local VLM to write the Pass 2 prompt from the draft
+     and the rotated 3D view.
+  4. Play POSTs the camera parameters, the mesh Z-buffer depth and any prompt to
+     /camera_adjust/resume; Skip sends skipped=true (switch_index=1).
+  5. execute() unblocks and outputs (image, depth_map, camera_prompt, switch_index).
+     After Play the scene stays cached ("Ready (Cached)"): "Render Angle" stores a one-shot
+     angle via /camera_adjust/set_pending_angle and re-queues, so more angles need no new Pass 1.
 """
 
 from __future__ import annotations
@@ -29,10 +32,9 @@ import numpy as np
 import torch
 
 from .depth_utils import resolve_depth_map
-from . import prerender_utils
 from . import depth_utils
 from . import vlm_utils
-from . import sharp_utils
+from . import mesh_utils
 
 logger = logging.getLogger("ComfyUI-CameraAdjust")
 
@@ -76,6 +78,7 @@ _node_states: Dict[str, Dict[str, Any]] = {}
 _scene_cache: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
 _pending_angles: Dict[str, Dict[str, Any]] = {}
 _last_scenes: Dict[str, Dict[str, Any]] = {}
+_last_draft_images: Dict[str, Any] = {}
 _state_lock = threading.Lock()
 _routes_registered = False
 
@@ -124,23 +127,20 @@ def clear_scene_cache() -> None:
         _scene_cache.clear()
         _pending_angles.clear()
         _last_scenes.clear()
+        _last_draft_images.clear()
+
 
 
 def _parse_angle_payload(data: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize a /resume or /set_pending_angle JSON payload into one canonical dict."""
     skipped = bool(data.get("skipped", data.get("skip", False)))
-    raw_yaw = data.get("horizontal", data.get("yaw", 0.0))
-    raw_pitch = data.get("vertical", data.get("pitch", 0.0))
-    horizontal = _clamp(raw_yaw, -180.0, 180.0)
-    vertical = _clamp(raw_pitch, -60.0, 60.0)
+    horizontal = _clamp(data.get("horizontal", data.get("yaw", 0.0)), -180.0, 180.0)
+    vertical = _clamp(data.get("vertical", data.get("pitch", 0.0)), -60.0, 60.0)
     zoom = _clamp(data.get("zoom", 0.0), -50.0, 50.0)
     pan_x = _clamp(data.get("pan_x", 0.0), -100.0, 100.0)
     pan_y = _clamp(data.get("pan_y", 0.0), -100.0, 100.0)
     anchor_x = _clamp(data.get("anchor_x", 0.5), 0.0, 1.0)
     anchor_y = _clamp(data.get("anchor_y", 0.5), 0.0, 1.0)
-    preview_b64 = data.get("preview_b64")
-    if preview_b64 is not None and not isinstance(preview_b64, str):
-        preview_b64 = None
     has_cam_prompt = "camera_prompt" in data and data.get("camera_prompt") is not None
     custom_prompt = data.get("custom_prompt", data.get("camera_prompt"))
     if custom_prompt is not None and not isinstance(custom_prompt, str):
@@ -152,15 +152,20 @@ def _parse_angle_payload(data: Dict[str, Any]) -> Dict[str, Any]:
     draft_orientation = data.get("draft_orientation")
     if draft_orientation is not None and not isinstance(draft_orientation, str):
         draft_orientation = None
-    use_3d_ref = bool(data.get("use_3d_ref", False))
-    render_ref_b64 = data.get("render_ref_b64", data.get("ref_capture_b64"))
-    if render_ref_b64 is not None and not isinstance(render_ref_b64, str):
-        render_ref_b64 = None
     depth_capture_b64 = data.get("depth_capture_b64")
     if depth_capture_b64 is not None and not isinstance(depth_capture_b64, str):
         depth_capture_b64 = None
-    raw_denoise = data.get("preview_3d_denoise", data.get("denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE))
-    preview_3d_denoise = prerender_utils.clamp_3d_denoise(raw_denoise)
+    clay_b64 = data.get("clay_b64")
+    if clay_b64 is not None and not isinstance(clay_b64, str):
+        clay_b64 = None
+    vlm_prompt_used = bool(data.get("vlm_prompt_used", False))
+    if "prompt_edited" in data:
+        prompt_edited = bool(data.get("prompt_edited", False))
+    else:
+        prompt_edited = custom_prompt_edited
+    view_kind = data.get("view_kind")
+    if not isinstance(view_kind, str):
+        view_kind = ""
     return {
         "skipped": skipped,
         "horizontal": horizontal,
@@ -170,15 +175,17 @@ def _parse_angle_payload(data: Dict[str, Any]) -> Dict[str, Any]:
         "pan_y": pan_y,
         "anchor_x": anchor_x,
         "anchor_y": anchor_y,
-        "preview_b64": preview_b64,
         "custom_prompt_edited": custom_prompt_edited,
         "custom_prompt": custom_prompt,
         "draft_orientation": draft_orientation,
-        "use_3d_ref": use_3d_ref,
-        "render_ref_b64": render_ref_b64,
         "depth_capture_b64": depth_capture_b64,
-        "preview_3d_denoise": preview_3d_denoise,
+        "clay_b64": clay_b64,
+        "vlm_prompt_used": vlm_prompt_used,
+        "prompt_edited": prompt_edited,
+        "view_kind": view_kind,
     }
+
+
 
 # Thresholds matching build_camera_prompt photographic bins
 YAW_CHANGE_THRESHOLD_DEG = 10.0
@@ -209,6 +216,7 @@ def _send_ws_event(event_name: str, payload: Dict[str, Any]) -> None:
         PromptServer.instance.send_sync(event_name, payload)
     except Exception as exc:
         logger.warning("[CameraAdjust] send_sync(%s) failed: %s", event_name, exc)
+
 
 
 def _register_routes() -> bool:
@@ -250,7 +258,6 @@ def _register_routes() -> bool:
                     )
                 state["result"] = parsed
                 state["resumed"] = True
-                state["pending_preview"] = None
                 state["event"].set()
                 wake = state.get("wake_event")
                 if wake is not None:
@@ -306,7 +313,8 @@ def _register_routes() -> bool:
                     "waiting": False,
                     "node_id": nid,
                     "has_cached_scene": last is not None,
-                    "last_scene": dict(last) if last is not None else None,
+                    # mesh_bytes is binary; the browser fetches it from /camera_adjust/mesh/{node_id}.
+                    "last_scene": {k: v for k, v in last.items() if k != "mesh_bytes"} if last is not None else None,
                     "has_pending_angle": nid in _pending_angles,
                 })
             payload = dict(state["payload"])
@@ -314,160 +322,93 @@ def _register_routes() -> bool:
             return web.json_response(payload)
 
 
-    @routes.post("/camera_adjust/render_preview")
-    async def _render_preview(request):
-        """Queue ONE lazy live-preview render for a paused node (latest request wins).
 
-        The actual GPU work happens on the paused execution thread, never here.
-        """
-        try:
-            data = await request.json()
-        except Exception:
-            return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
-        try:
-            node_id = str(data.get("node_id", ""))
-            if not node_id:
-                return web.json_response({"status": "error", "message": "Missing node_id"}, status=400)
-            req = {
-                "request_id": str(data.get("request_id", "") or ""),
-                "yaw": _clamp(_to_float(data.get("yaw", data.get("horizontal", 0.0))), -180.0, 180.0),
-                "pitch": _clamp(_to_float(data.get("pitch", data.get("vertical", 0.0))), -60.0, 60.0),
-                "zoom": _clamp(_to_float(data.get("zoom", 0.0)), -50.0, 50.0),
-                "pan_x": _clamp(_to_float(data.get("pan_x", 0.0)), -100.0, 100.0),
-                "pan_y": _clamp(_to_float(data.get("pan_y", 0.0)), -100.0, 100.0),
-                "prompt": data.get("prompt") if isinstance(data.get("prompt"), str) else "",
-                "custom_edited": bool(data.get("custom_edited", False)),
-                "draft_orientation": data.get("draft_orientation") if isinstance(data.get("draft_orientation"), str) else None,
-                "render_ref_b64": data.get("render_ref_b64") if isinstance(data.get("render_ref_b64"), str) else "",
-                "preview_3d_denoise": prerender_utils.clamp_3d_denoise(data.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)),
-            }
-            with _state_lock:
-                state = _node_states.get(node_id)
-                if state is None:
-                    return web.json_response(
-                        {"status": "error", "message": f"No waiting node id={node_id}"}, status=404
-                    )
-                if state.get("resumed"):
-                    return web.json_response({"status": "resumed", "node_id": node_id})
-                if not state.get("can_live_preview"):
-                    return web.json_response({
-                        "status": "disabled",
-                        "node_id": node_id,
-                        "request_id": req["request_id"],
-                        "reason": state.get("live_preview_reason", "unavailable"),
-                    })
 
-                prompt = _effective_preview_prompt(state, req)
-                ref_tag = _render_ref_tag(state, req)
-                key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state, ref_tag=ref_tag, pan_x=req["pan_x"], pan_y=req["pan_y"])
-
-                cached = state["preview_cache"].get(key)
-                if cached is not None:
-                    payload = _public_preview(cached)
-                    payload.update({"request_id": req["request_id"], "cached": True, "elapsed": 0.0})
-                    state["latest_preview"] = payload
-                    if cached.get("_tensor") is not None:
-                        state["latest_preview_tensor"] = cached.get("_tensor")
-                        state["latest_preview_meta"] = {"yaw": req["yaw"], "pitch": req["pitch"], "zoom": req["zoom"]}
-                    state["pending_preview"] = None
-                    return web.json_response(dict(payload, status="cached"))
-
-                if _is_neutral_preview_request(req):
-                    payload = _original_preview_payload(state, req)
-                    state["latest_preview"] = payload
-                    state["pending_preview"] = None
-                    return web.json_response(dict(payload, status="original"))
-
-                # Latest-wins slot: a newer request replaces an older queued one.
-                state["pending_preview"] = req
-                state["wake_event"].set()
-            return web.json_response({"status": "queued", "node_id": node_id, "request_id": req["request_id"]})
-        except Exception as exc:
-            logger.exception("[CameraAdjust] /camera_adjust/render_preview error: %s", exc)
-            return web.json_response({"status": "error", "message": str(exc)}, status=500)
-
-    @routes.post("/camera_adjust/pin_preview")
-    async def _pin_preview(request):
-        """Pin (or unpin) the latest live preview as the base geometry reference (image2)."""
-        try:
-            data = await request.json()
-        except Exception:
-            return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
-        try:
-            node_id = str(data.get("node_id", ""))
-            if not node_id:
-                return web.json_response({"status": "error", "message": "Missing node_id"}, status=400)
-            pin = bool(data.get("pin", True))
-            with _state_lock:
-                state = _node_states.get(node_id)
-                if state is None:
-                    return web.json_response(
-                        {"status": "error", "message": f"No waiting node id={node_id}"}, status=404
-                    )
-                if state.get("resumed"):
-                    return web.json_response({"status": "resumed", "node_id": node_id})
-                if not pin:
-                    state["pinned_image"] = None
-                    state["pinned_meta"] = None
-                    state["pin_generation"] = int(state.get("pin_generation", 0)) + 1
-                    return web.json_response({"status": "ok", "pinned": False, "node_id": node_id})
-                tensor = state.get("latest_preview_tensor")
-                if tensor is None:
-                    return web.json_response(
-                        {"status": "no_preview", "pinned": False, "node_id": node_id,
-                         "message": "No live preview to pin yet"},
-                    )
-                meta = dict(state.get("latest_preview_meta") or {})
-                state["pinned_image"] = tensor
-                state["pinned_meta"] = meta
-                state["pin_generation"] = int(state.get("pin_generation", 0)) + 1
-                return web.json_response({"status": "ok", "pinned": True, "node_id": node_id, "meta": meta})
-        except Exception as exc:
-            logger.exception("[CameraAdjust] /camera_adjust/pin_preview error: %s", exc)
-            return web.json_response({"status": "error", "message": str(exc)}, status=500)
-
-    @routes.get("/camera_adjust/preview")
-    async def _preview(request):
-        """Polling fallback: latest live-preview payload for a paused node."""
-        node_id = str(request.query.get("node_id", ""))
-        with _state_lock:
-            state = _node_states.get(node_id)
-            if state is None:
-                return web.json_response({"waiting": False, "node_id": node_id, "preview": None})
-            latest = state.get("latest_preview")
-            pending = state.get("pending_preview")
-            return web.json_response({
-                "waiting": True,
-                "node_id": node_id,
-                "can_live_preview": bool(state.get("can_live_preview")),
-                "pending_request_id": pending.get("request_id") if pending else None,
-                "rendering_request_id": state.get("rendering_request_id"),
-                "preview": dict(latest) if latest else None,
-            })
-
-    @routes.get("/camera_adjust/splat/{node_id}")
-    async def _get_splat(request):
-        """Serve the binary 32-byte .splat buffer for a paused node."""
+    @routes.get("/camera_adjust/mesh/{node_id}")
+    async def _get_mesh(request):
+        """Serve the binary CMSH low-poly mesh buffer (active pause, or cached scene after resume)."""
         node_id = str(request.match_info.get("node_id", ""))
-        with _state_lock:
-            state = _node_states.get(node_id)
-            data = state.get("splat_bytes") if state is not None else None
-            count = int(state["payload"].get("splat_count", 0)) if state is not None else 0
+        data = _lookup_mesh_bytes(node_id)
         if not data:
-            return web.Response(status=404, text="Splat not ready")
+            return web.Response(status=404, text="Mesh not ready")
         return web.Response(
             body=data,
             content_type="application/octet-stream",
-            headers={
-                "Cache-Control": "no-store",
-                "X-Splat-Count": str(count),
-            },
+            headers={"Cache-Control": "no-store"},
         )
+
+    @routes.post("/camera_adjust/vlm_prompt")
+    async def _vlm_prompt(request):
+        """Write a Pass 2 prompt with the local VLM from the Pass 1 draft + rotated 3D view.
+
+        Explicit user action (the VLM Prompt button), so it also works when vlm_mode == "Off".
+        """
+        import asyncio
+
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        try:
+            node_id = str(data.get("node_id", ""))
+            if not node_id:
+                return web.json_response({"ok": False, "error": "Missing node_id"}, status=400)
+            draft, meta = _lookup_draft_for_vlm(node_id)
+            if draft is None:
+                return web.json_response(
+                    {"ok": False, "error": f"No Pass 1 draft cached for node id={node_id}. Run the workflow once first."},
+                    status=404,
+                )
+            clay = _decode_view_image(data.get("clay_b64"))
+            depth = _decode_view_image(data.get("depth_b64", data.get("depth_capture_b64")))
+            if clay is not None:
+                target, kind = clay, "3d_mesh"
+            elif depth is not None:
+                target = depth
+                req_kind = data.get("view_kind")
+                kind = req_kind if isinstance(req_kind, str) and req_kind.strip() and "mesh" not in req_kind else "depth"
+            else:
+                return web.json_response(
+                    {"ok": False, "error": "No rotated 3D view received (clay_b64 / depth_b64 missing)."}, status=400
+                )
+            vlm_model = data.get("vlm_model")
+            if not isinstance(vlm_model, str) or not vlm_model.strip():
+                vlm_model = meta.get("vlm_model", vlm_utils.VLM_MODEL_AUTO)
+            scene_prompt = data.get("scene_prompt")
+            if not isinstance(scene_prompt, str):
+                scene_prompt = meta.get("scene_prompt", "")
+            result = await asyncio.to_thread(
+                vlm_utils.generate_prompt_from_3d_view,
+                draft,
+                target,
+                scene_prompt=scene_prompt,
+                yaw=_to_float(data.get("yaw", data.get("horizontal", 0.0))),
+                pitch=_to_float(data.get("pitch", data.get("vertical", 0.0))),
+                zoom=_to_float(data.get("zoom", 0.0)),
+                pan_x=_to_float(data.get("pan_x", 0.0)),
+                pan_y=_to_float(data.get("pan_y", 0.0)),
+                vlm_model=vlm_model,
+                view_kind=kind,
+                mode=meta.get("vlm_mode", vlm_utils.VLM_AUTO),
+            )
+            payload = {
+                "ok": bool(result.get("ok")),
+                "prompt": result.get("prompt", ""),
+                "elapsed_s": result.get("elapsed_s", 0.0),
+                "model": result.get("model", ""),
+                "view_kind": result.get("view_kind", kind),
+                "error": result.get("error", ""),
+                "node_id": node_id,
+            }
+            return web.json_response(payload)
+        except Exception as exc:
+            logger.exception("[CameraAdjust] /camera_adjust/vlm_prompt error: %s", exc)
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
     _routes_registered = True
     logger.info(
-        "[CameraAdjust] Registered /camera_adjust/resume, /camera_adjust/state, "
-        "/camera_adjust/render_preview, /camera_adjust/pin_preview, /camera_adjust/preview and /camera_adjust/splat/{node_id} routes."
+        "[CameraAdjust] Registered /camera_adjust/resume, /camera_adjust/set_pending_angle, /camera_adjust/state, "
+        "/camera_adjust/mesh/{node_id} and /camera_adjust/vlm_prompt routes."
     )
     return True
 
@@ -525,48 +466,6 @@ def _depth_to_b64(depth_tensor: Optional[torch.Tensor], max_px: int = 512) -> st
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _b64_to_rgba_tensor(data_url: str, target_h: int, target_w: int) -> Optional[torch.Tensor]:
-    """Decode a PNG/JPEG data URI to a (1, target_h, target_w, 4) float32 RGBA tensor preserving alpha."""
-    if not _pil_available or not data_url:
-        return None
-    try:
-        encoded = data_url.split(",", 1)[1] if "," in data_url else data_url
-        raw = base64.b64decode(encoded)
-        pil_img = PILImage.open(io.BytesIO(raw)).convert("RGBA")
-        if pil_img.size != (target_w, target_h):
-            pil_img = pil_img.resize((target_w, target_h), PILImage.Resampling.LANCZOS)
-        arr = np.asarray(pil_img, dtype=np.float32) / 255.0
-        return torch.from_numpy(arr).unsqueeze(0).contiguous()
-    except Exception as exc:
-        logger.warning("[CameraAdjust] Failed to decode RGBA preview: %s", exc)
-        return None
-
-
-def _b64_to_tensor(data_url: str, target_h: int, target_w: int) -> Optional[torch.Tensor]:
-    """Decode a data URI (PNG/JPEG) to a ComfyUI IMAGE tensor (1, target_h, target_w, 3)."""
-    if not _pil_available or not data_url:
-        return None
-    try:
-        encoded = data_url.split(",", 1)[1] if "," in data_url else data_url
-        raw = base64.b64decode(encoded)
-        pil_img = PILImage.open(io.BytesIO(raw))
-
-        # Composite transparent images cleanly onto neutral dark canvas backdrop
-        if pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info):
-            rgba = pil_img.convert("RGBA")
-            bg = PILImage.new("RGBA", rgba.size, (18, 20, 26, 255))
-            pil_img = PILImage.alpha_composite(bg, rgba).convert("RGB")
-        else:
-            pil_img = pil_img.convert("RGB")
-
-        if pil_img.size != (target_w, target_h):
-            pil_img = pil_img.resize((target_w, target_h), PILImage.Resampling.LANCZOS)
-
-        arr = np.asarray(pil_img, dtype=np.float32) / 255.0
-        return torch.from_numpy(arr).unsqueeze(0).contiguous()
-    except Exception as exc:
-        logger.warning("[CameraAdjust] Failed to decode preview_b64: %s", exc)
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -630,8 +529,6 @@ def strip_camera_conflicts(scene_prompt: str) -> str:
     return result.strip()
 
 
-def _word_count(text: str) -> int:
-    return len(re.findall(r"\S+", text or ""))
 
 
 # ---------------------------------------------------------------------------
@@ -767,6 +664,52 @@ def _scene_card_orientation(scene_card: Optional[Dict[str, Any]], draft_orientat
     return None
 
 
+_DEDUPE_STOPWORDS = frozenset({
+    "the", "and", "with", "from", "into", "for", "its", "her", "his", "their",
+    "side", "view", "are", "was", "rear", "back", "front", "far", "other",
+    "opposite", "both", "showing", "exposing", "visible", "seen",
+})
+
+
+def _content_words(text: str) -> set:
+    return {
+        w for w in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(w) >= 3 and w not in _DEDUPE_STOPWORDS
+    }
+
+
+def dedupe_clause(base_text: str, extra_text: str) -> str:
+    """Drop comma/semicolon clauses from extra_text whose words heavily overlap base_text."""
+    extra = (extra_text or "").strip().rstrip(".,;")
+    if not extra:
+        return ""
+    seen_words = _content_words(base_text)
+    kept: List[str] = []
+    dropped_any = False
+    for raw in re.split(r"[,;]+", extra):
+        clause = re.sub(r"\s+", " ", raw).strip()
+        if not clause:
+            continue
+        c_words = _content_words(clause)
+        if not c_words:
+            dropped_any = True
+            continue
+        overlap = len(c_words & seen_words)
+        ratio = overlap / float(len(c_words))
+        if ratio >= 0.6 or (overlap >= 2 and ratio >= 0.5):
+            dropped_any = True
+            continue
+        cleaned = re.sub(r"^(?:and|plus|with)\s+", "", clause, flags=re.IGNORECASE).strip()
+        if cleaned:
+            kept.append(cleaned)
+            seen_words |= c_words
+        else:
+            dropped_any = True
+    if not dropped_any:
+        return extra
+    return ", ".join(kept)
+
+
 def _card_text(scene_card: Optional[Dict[str, Any]], key: str, fallback: str) -> str:
     if isinstance(scene_card, dict):
         v = scene_card.get(key)
@@ -788,16 +731,19 @@ def scene_view_phrase(target_az: float, scene_card: Optional[Dict[str, Any]]) ->
         return f"straight-on front view of the {subject}, showing {front}", False
     if a < 67.5:
         where = "right" if target_az > 0 else "left"
-        return f"front three-quarter view from the {where} of the {subject}, showing {front} and {side}", False
+        side_new = dedupe_clause(front, side)
+        details = f"{front} and {side_new}" if side_new else front
+        return f"front three-quarter view from the {where} of the {subject}, showing {details}", False
     if a < 112.5:
         where = "right" if target_az > 0 else "left"
         if secondary:
             return f"full side profile view from the {where} of both the {subject} and {secondary}, showing {side}", False
         return f"full side profile view from the {where} of the {subject}, showing {side}", False
-    # Rear views: zero pink-elephant negation of front_details (never leak eyes/smirk/face details).
-    if opposite:
-        opp_clause = f", exposing {opposite}"
-    elif secondary:
+    # Rear views: zero pink-elephant negation of front_details and zero duplicate clauses.
+    opp_new = dedupe_clause(rear, opposite) if opposite else ""
+    if opp_new:
+        opp_clause = f", exposing {opp_new}"
+    elif secondary and dedupe_clause(rear, secondary):
         opp_clause = f", viewing the far opposite side of the {secondary}"
     else:
         opp_clause = ""
@@ -813,41 +759,6 @@ def scene_view_phrase(target_az: float, scene_card: Optional[Dict[str, Any]]) ->
         f"seen strictly from behind with the face and front completely out of view, "
         f"showing {rear}{opp_clause}"
     ), True
-
-
-REF3D_FAITHFUL_BASE_PROMPT = (
-    "Faithfully re-render and refine the exact 3D camera viewpoint, perspective, framing, "
-    "and placement of all subjects and objects shown in Image 1. Transfer the sharp details, "
-    "character identity, clothing, vehicle or object design, textures, lighting, colors, and "
-    "visual style from Image 2, and naturally reconstruct any soft or blurred background regions "
-    "to match Image 2 without altering the camera angle or rotating subjects away from Image 1."
-)
-
-
-def build_3dref_prompt(
-    scene_prompt: str = "",
-    scene_card: Optional[Dict[str, Any]] = None,
-    prompt_style: str = "Universal Edit (Preserve Scene)",
-) -> str:
-    """Build a 3DGS-faithful prompt locked to Image 1 (3DGS render) with details from Image 2 (draft).
-
-    Avoids VLM orientation-bucket angle guesses that could fight the exact 3DGS camera viewpoint,
-    while preserving the user's full scene_prompt (with only conflicting camera-angle phrases stripped).
-    """
-    style = _normalize_prompt_style(prompt_style)
-    if style == "short":
-        return REF3D_FAITHFUL_BASE_PROMPT
-    sp_original = (scene_prompt or "").strip()
-    cleaned = strip_camera_conflicts(sp_original) if sp_original else ""
-    if cleaned:
-        return f"{REF3D_FAITHFUL_BASE_PROMPT}\n\n{cleaned}"
-    style_summary = _card_text(scene_card, "style_summary", "")
-    if style_summary:
-        tail = style_summary.rstrip()
-        if tail and tail[-1] not in ".!?":
-            tail += "."
-        return f"{REF3D_FAITHFUL_BASE_PROMPT}\n\nStyle & environment details: {tail}"
-    return REF3D_FAITHFUL_BASE_PROMPT
 
 
 def build_camera_prompt(
@@ -908,22 +819,11 @@ def build_camera_prompt(
     is_reverse_angle = h_abs >= REVERSE_ANGLE_YAW_DEG or is_rear_view
     target_phrase = f"the {subject} and {secondary}" if secondary else f"the {subject}"
 
-    # Whole-scene 3D orbit directive on large rotations so vehicles/objects & background rotate together
+    # Concise whole-scene orientation directive on large rotations (never repeats the full subject string)
     if scene_aware and is_reverse_angle:
-        if secondary:
-            clauses.append(
-                f"reverse-angle camera orbit: the camera has moved around the entire 3D scene to the far opposite side of {target_phrase}, "
-                f"reversing the vehicle/object orientation, left/right placement, and foreground/background perspective relative to the reference image"
-            )
-        else:
-            clauses.append(
-                f"reverse-angle camera orbit: the camera has moved around the entire 3D scene to the far opposite side of the {subject}, "
-                f"reversing left/right placement and foreground/background perspective relative to the reference image"
-            )
+        clauses[0] = f"{clauses[0]}, with reversed scene orientation and background perspective"
     elif scene_aware and h_abs >= 65.0 and secondary:
-        clauses.append(
-            f"orbiting around both the {subject} and {secondary} so their angles rotate together with the scene"
-        )
+        clauses.append("rotating the entire scene and supporting objects together")
 
     # Horizontal orbit (yaw) — relative to current viewpoint, zero raw degrees
     if not scene_aware and h_abs >= YAW_CHANGE_THRESHOLD_DEG:
@@ -958,11 +858,11 @@ def build_camera_prompt(
     if v_abs >= PITCH_CHANGE_THRESHOLD_DEG:
         if v > 0:
             if v_abs >= 42.0:
-                clauses.append("raise the camera to a steep overhead bird's-eye view looking down")
+                clauses.append("raise to a steep overhead bird's-eye view")
             elif v_abs >= 22.0:
-                clauses.append("raise the camera to a high-angle viewpoint looking down from above")
+                clauses.append("raise to a high-angle view looking down")
             else:
-                clauses.append("raise the camera to a slightly higher angle looking down")
+                clauses.append("raise to a slightly higher angle")
         else:
             if v_abs >= 42.0:
                 clauses.append("drop the camera to a dramatic ground-level worm's-eye view looking up")
@@ -974,7 +874,9 @@ def build_camera_prompt(
     if scene_aware and v >= TOP_DETAILS_MIN_PITCH_DEG:
         top = _card_text(scene_card, "top_details", "")
         if top:
-            clauses.append(f"showing {top}")
+            top_new = dedupe_clause(" ".join(clauses), top)
+            if top_new:
+                clauses.append(f"showing {top_new}")
 
     # Zoom / camera distance
     if z_abs >= ZOOM_CHANGE_THRESHOLD_PCT:
@@ -985,9 +887,9 @@ def build_camera_prompt(
                 clauses.append("move the camera closer for a tighter medium close-up")
         else:
             if z_abs >= 25.0:
-                clauses.append("pull the camera far back for a wide establishing shot")
+                clauses.append("pull far back to a wide establishing shot")
             else:
-                clauses.append("pull the camera back for a wider medium-wide shot")
+                clauses.append("pull back to a medium-wide shot")
 
     # Horizontal & vertical camera shift (pan)
     px = _clamp(pan_x, -100.0, 100.0)
@@ -1001,7 +903,7 @@ def build_camera_prompt(
         if py > 0:
             clauses.append("shift camera upward, framing the subject lower in the frame")
         else:
-            clauses.append("shift camera downward, framing the subject higher in the frame")
+            clauses.append("shift camera downward, placing subject higher in the frame")
 
     # Neutral camera -> return original scene prompt as-is (or "")
     if not clauses:
@@ -1016,60 +918,39 @@ def build_camera_prompt(
     if abs(float(anchor_x) - 0.5) >= 0.08 or abs(float(anchor_y) - 0.5) >= 0.08:
         h_pos = "left" if anchor_x < 0.42 else ("right" if anchor_x > 0.58 else "center")
         v_pos = "upper" if anchor_y < 0.42 else ("lower" if anchor_y > 0.58 else "middle")
-        anchor_note = f", pivoting around the {v_pos}-{h_pos} area of the frame"
+        anchor_note = f", pivoting around {v_pos}-{h_pos}"
 
     style = _normalize_prompt_style(prompt_style)
+    if is_reverse_angle and scene_aware and sp and _card_text(eff_card, "style_summary", ""):
+        sp = dedupe_clause(action, sp)
+
     if style == "edit":
         if is_reverse_angle:
-            # Strong layout-override directive so Krea 2 re-renders the entire 3D scene viewpoint
-            # rather than keeping the subject/vehicle/city locked to the original framing.
-            keep_who = f"{subject} and {secondary}" if secondary else subject
             keep = (
-                f"Keep the same identity, outfit or design details, materials, lighting, colors, and visual style of {keep_who}, "
-                f"while completely re-rendering the 3D camera viewpoint, vehicle/object angle, and reversed background layout — "
-                f"do not copy the reference image's original composition or keep the subject/object facing the same way."
+                "Keep the subject's identity, materials, lighting, and style "
+                "while re-rendering the viewpoint and background."
             )
             base = f"{action}{anchor_note}. {keep}"
-            merged = f"{base} Style & environment details: {sp}" if sp else base
+            merged = f"{base} Style details: {sp}" if sp else base
         elif h_abs >= LARGE_ORBIT_YAW_DEG:
             keep = (
-                f"Keep the same {subject}, environment, lighting, colors, and visual style as the reference image, "
-                f"completely re-rendering the 3D camera viewpoint and object orientation rather than keeping the original composition."
+                "Keep the subject's identity, materials, lighting, and style, "
+                "re-rendering the 3D viewpoint from the new angle."
             )
             base = f"{action}{anchor_note}. {keep}"
-            merged = f"{base} Preserve these scene details: {sp}" if sp else base
+            merged = f"{base} Scene details: {sp}" if sp else base
         else:
-            keep = "Keep the exact same subject, environment, lighting, colors, and visual style from the reference image."
+            keep = "Keep the exact same subject, environment, lighting, colors, and style from the reference image."
             base = f"{action}{anchor_note}. {keep}"
-            merged = f"{base} Preserve these scene details: {sp}" if sp else base
+            merged = f"{base} Scene details: {sp}" if sp else base
     else:
         base = f"{action}{anchor_note}"
         merged = f"{base}. Preserve: {sp}" if sp else base
-
-    # Concise closing camera lock (avoid repeating a bloated paragraph verbatim).
-    if sp and is_reverse_angle:
-        tail = merged.rstrip()
-        if tail and tail[-1] not in ".!?":
-            tail += "."
-        merged = (
-            f"{tail} Final camera instruction: reverse-angle view strictly from behind {target_phrase} "
-            f"with the face and front completely out of view, opposite side of the scene and reversed background perspective{anchor_note}."
-        )
-    elif sp and _word_count(sp) > LONG_SCENE_PROMPT_WORDS:
-        tail = merged.rstrip()
-        if tail and tail[-1] not in ".!?":
-            tail += "."
-        merged = f"{tail} Final camera instruction: {action}{anchor_note}."
     return merged
 
 
-# ---------------------------------------------------------------------------
-# Option 3: lazy on-release live preview helpers
-# ---------------------------------------------------------------------------
+
 PAUSE_POLL_SECONDS = 0.5
-PREVIEW_CACHE_STEP = 3.0
-PREVIEW_NEUTRAL_EPS = 5.0
-PREVIEW_CACHE_MAX_ENTRIES = 64
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
@@ -1079,257 +960,42 @@ def _to_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
-def _render_ref_tag(state: Optional[Dict[str, Any]], req: Optional[Dict[str, Any]]) -> str:
-    """Stable cache tag for an eligible 3DGS image2 reference (empty if pinned, rear, or absent)."""
-    if not state or not req:
-        return ""
-    if state.get("pinned_image") is not None:
-        return ""
-    if abs(float(req.get("yaw", 0.0))) > prerender_utils.REF3D_MAX_YAW_DEG:
-        return ""
-    b64 = req.get("render_ref_b64") or ""
-    if not isinstance(b64, str) or not b64.strip():
-        return ""
-    den = prerender_utils.clamp_3d_denoise(req.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE))
-    den_q = round(den / 0.02) * 0.02
-    digest = hashlib.sha1(b64.encode("ascii", errors="ignore")).hexdigest()[:12]
-    return f"3d:{digest}:d{den_q:.2f}"
-
-
-def _preview_cache_key(
-    yaw: float,
-    pitch: float,
-    zoom: float,
-    prompt: str,
-    state: Optional[Dict[str, Any]] = None,
-    ref_tag: str = "",
-    pan_x: float = 0.0,
-    pan_y: float = 0.0,
-) -> Tuple:
-    """Quantize camera to 3-degree / 3-percent bins so tiny jitters reuse a cached preview.
-
-    The pin generation, pan shift, and 3DGS ref tag are part of the key so toggling Pin as Base,
-    3D Ref, or panning never returns a stale preview from the wrong framing/conditioning mode.
-    """
-    q = lambda x: float(round(float(x) / PREVIEW_CACHE_STEP) * PREVIEW_CACHE_STEP)
-    pin_gen = int((state or {}).get("pin_generation", 0) or 0)
-    pinned = (state or {}).get("pinned_image") is not None
-    qpx = q(pan_x)
-    qpy = q(pan_y)
-    base = (q(yaw), q(pitch), q(zoom), (prompt or "").strip(), pin_gen if pinned else 0, pinned)
-    if qpx != 0.0 or qpy != 0.0:
-        return base + (ref_tag, qpx, qpy)
-    if ref_tag:
-        return base + (ref_tag,)
-    return base
-
-
-def _public_preview(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Copy of a cached preview payload without private (non-JSON) entries."""
-    return {k: v for k, v in payload.items() if not str(k).startswith("_")}
-
-
-def _effective_preview_prompt(state: Dict[str, Any], req: Dict[str, Any]) -> str:
-    """Prompt used for the live preview: the prompt box text, or the auto-built prompt if empty."""
-    prompt = req.get("prompt")
-    if isinstance(prompt, str) and prompt.strip():
-        return prompt.strip()
-    use_3d_ref = (
-        state.get("pinned_image") is None
-        and abs(float(req.get("yaw", 0.0))) <= prerender_utils.REF3D_MAX_YAW_DEG
-        and bool(req.get("render_ref_b64"))
-    )
-    if use_3d_ref:
-        return build_3dref_prompt(
-            scene_prompt=state.get("scene_prompt", ""),
-            scene_card=state.get("scene_card"),
-            prompt_style=state.get("prompt_style", "Universal Edit (Preserve Scene)"),
-        ).strip()
-    orientation = req.get("draft_orientation")
-    if orientation is None:
-        orientation = state.get("draft_orientation")
-    return build_camera_prompt(
-        horizontal=req["yaw"],
-        vertical=req["pitch"],
-        zoom=req["zoom"],
-        anchor_x=0.5,
-        anchor_y=0.5,
-        prompt_style=state.get("prompt_style", "Universal Edit (Preserve Scene)"),
-        scene_prompt=state.get("scene_prompt", ""),
-        scene_card=state.get("scene_card"),
-        draft_orientation=orientation,
-        pan_x=float(req.get("pan_x", 0.0)),
-        pan_y=float(req.get("pan_y", 0.0)),
-    ).strip()
-
-
-def _is_neutral_preview_request(req: Dict[str, Any]) -> bool:
-    """Neutral camera with an unedited prompt -> the original draft is the right preview."""
-    if req.get("custom_edited"):
-        return False
-    return (
-        abs(req["yaw"]) < PREVIEW_NEUTRAL_EPS
-        and abs(req["pitch"]) < PREVIEW_NEUTRAL_EPS
-        and abs(req["zoom"]) < PREVIEW_NEUTRAL_EPS
-        and abs(float(req.get("pan_x", 0.0))) < PAN_CHANGE_THRESHOLD_PCT
-        and abs(float(req.get("pan_y", 0.0))) < PAN_CHANGE_THRESHOLD_PCT
+def _is_interrupt(exc: BaseException) -> bool:
+    return exc.__class__.__name__ == "InterruptProcessingException" or isinstance(
+        exc, (KeyboardInterrupt, SystemExit, InterruptedError)
     )
 
 
-def _original_preview_payload(state: Dict[str, Any], req: Dict[str, Any]) -> Dict[str, Any]:
-    return {
+def normalize_depth_mode(depth_mode: Any) -> str:
+    """Map depth_mode to one of DEPTH_MODES; legacy "Off (2.5D Only)" becomes "Off"."""
+    s = str(depth_mode or "").strip()
+    low = s.lower()
+    if low.startswith("off"):
+        return "Off"
+    if low.startswith("external"):
+        return "External depth_map"
+    return "Auto (Depth Anything V2 Small)"
+
+
+def _report_download_progress(state: Dict[str, Any], done: int, total: int) -> None:
+    """Emit camera_adjust.mesh_status while the Hunyuan3D-2 Turbo checkpoint downloads."""
+    done = int(done or 0)
+    total = int(total or 0)
+    pct = int(done * 100 / total) if total > 0 else None
+    label = f"Downloading Hunyuan3D-2 Turbo ({pct}%)..." if pct is not None else "Downloading Hunyuan3D-2 Turbo..."
+    with _state_lock:
+        state["payload"]["mesh_status"] = "downloading"
+        state["payload"]["mesh_message"] = label
+    _send_ws_event("camera_adjust.mesh_status", {
         "node_id": state.get("node_id"),
-        "request_id": req.get("request_id", ""),
-        "kind": "original",
-        "image_b64": "",
-        "yaw": req["yaw"],
-        "pitch": req["pitch"],
-        "zoom": req["zoom"],
-        "elapsed": 0.0,
-        "cached": False,
-        "width": int(state.get("width", 0) or 0),
-        "height": int(state.get("height", 0) or 0),
-    }
-
-
-def _cache_put(cache: Dict[Any, Dict[str, Any]], key: Any, payload: Dict[str, Any]) -> None:
-    cache[key] = payload
-    while len(cache) > PREVIEW_CACHE_MAX_ENTRIES:
-        oldest = next(iter(cache))
-        cache.pop(oldest, None)
-
-
-def _process_preview_request(state: Dict[str, Any], req: Dict[str, Any]) -> None:
-    """Run on the paused execution thread: render (or reuse) one live preview and push it."""
-    node_id = state.get("node_id")
-    request_id = req.get("request_id", "")
-    prompt = _effective_preview_prompt(state, req)
-    ref_tag = _render_ref_tag(state, req)
-    key = _preview_cache_key(req["yaw"], req["pitch"], req["zoom"], prompt, state, ref_tag=ref_tag, pan_x=float(req.get("pan_x", 0.0)), pan_y=float(req.get("pan_y", 0.0)))
-
-    with _state_lock:
-        cached = state["preview_cache"].get(key)
-    if cached is not None:
-        payload = _public_preview(cached)
-        payload.update({"request_id": request_id, "cached": True, "elapsed": 0.0})
-        with _state_lock:
-            if cached.get("_tensor") is not None:
-                state["latest_preview_tensor"] = cached.get("_tensor")
-                state["latest_preview_meta"] = {"yaw": req["yaw"], "pitch": req["pitch"], "zoom": req["zoom"]}
-    elif _is_neutral_preview_request(req):
-        payload = _original_preview_payload(state, req)
-    else:
-        ctx = state.get("live_ctx") or {}
-        _send_ws_event("camera_adjust.preview_status", {
-            "node_id": node_id,
-            "request_id": request_id,
-            "status": "rendering",
-            "yaw": req["yaw"],
-            "pitch": req["pitch"],
-            "zoom": req["zoom"],
-        })
-        with _state_lock:
-            state["rendering_request_id"] = request_id
-        with _state_lock:
-            pinned_image = state.get("pinned_image")
-        render_ref_image = None
-        if (
-            pinned_image is None
-            and abs(float(req.get("yaw", 0.0))) <= prerender_utils.REF3D_MAX_YAW_DEG
-            and req.get("render_ref_b64")
-        ):
-            target_h = int(state.get("height", 0) or 0)
-            target_w = int(state.get("width", 0) or 0)
-            if target_h <= 0 or target_w <= 0:
-                d_img = ctx.get("image")
-                if d_img is not None and hasattr(d_img, "shape") and d_img.ndim == 4:
-                    target_h, target_w = int(d_img.shape[1]), int(d_img.shape[2])
-            if target_h > 0 and target_w > 0:
-                render_ref_image = _b64_to_rgba_tensor(req["render_ref_b64"], target_h, target_w)
-        try:
-            out = prerender_utils.render_single_preview(
-                model=ctx.get("model"),
-                clip=ctx.get("clip"),
-                vae=ctx.get("vae"),
-                negative=ctx.get("negative"),
-                draft_image=ctx.get("image"),
-                prompt=prompt,
-                preview_size=int(state.get("preview_size", prerender_utils.DEFAULT_PREVIEW_SIZE)),
-                preview_steps=int(state.get("preview_steps", prerender_utils.DEFAULT_PREVIEW_STEPS)),
-                seed=prerender_utils.PREVIEW_SEED,
-                pinned_image=pinned_image,
-                render_ref_image=render_ref_image,
-                preview_3d_denoise=float(req.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)),
-            )
-        except BaseException as exc:  # noqa: BLE001
-            with _state_lock:
-                state["rendering_request_id"] = None
-            if prerender_utils.is_interrupt(exc):
-                raise
-            logger.warning("[CameraAdjust] Live preview render failed for node %s: %s: %s", node_id, exc.__class__.__name__, exc)
-            prerender_utils.soft_empty_cache()
-            payload = {
-                "node_id": node_id,
-                "request_id": request_id,
-                "kind": "error",
-                "message": f"{exc.__class__.__name__}: {exc}",
-                "image_b64": "",
-                "yaw": req["yaw"],
-                "pitch": req["pitch"],
-                "zoom": req["zoom"],
-                "elapsed": 0.0,
-                "cached": False,
-            }
-            with _state_lock:
-                state["latest_preview"] = payload
-            _send_ws_event("camera_adjust.preview_ready", payload)
-            return
-        with _state_lock:
-            state["rendering_request_id"] = None
-
-        image_b64 = _tensor_to_b64(out["image"], max_px=max(int(out["width"]), int(out["height"])), quality=90)
-        depth_b64 = ""
-        if state.get("preview_depth_enabled"):
-            try:
-                d = depth_utils.estimate_depth(out["image"])
-                depth_b64 = _depth_to_b64(d, max_px=max(int(out["width"]), int(out["height"])))
-            except BaseException as exc:  # noqa: BLE001
-                if prerender_utils.is_interrupt(exc):
-                    raise
-                logger.warning("[CameraAdjust] Depth for live preview failed (%s); preview mesh uses 2.5D.", exc)
-                depth_b64 = ""
-        payload = {
-            "node_id": node_id,
-            "request_id": request_id,
-            "kind": "render",
-            "image_b64": image_b64,
-            "depth_b64": depth_b64,
-            "pinned_reference": pinned_image is not None,
-            "used_3d_ref": bool(out.get("used_3d_ref", False)),
-            "denoise": round(float(out.get("denoise", 1.0)), 3),
-            "yaw": req["yaw"],
-            "pitch": req["pitch"],
-            "zoom": req["zoom"],
-            "pan_x": float(req.get("pan_x", 0.0)),
-            "pan_y": float(req.get("pan_y", 0.0)),
-            "elapsed": round(float(out["elapsed"]), 2),
-            "cached": False,
-            "width": int(out["width"]),
-            "height": int(out["height"]),
-            "steps": int(out.get("steps", 0)),
-            "method": out.get("method", ""),
-        }
-        stored = dict(payload)
-        stored["_tensor"] = out["image"].detach().cpu().contiguous()
-        with _state_lock:
-            _cache_put(state["preview_cache"], key, stored)
-            state["latest_preview_tensor"] = stored["_tensor"]
-            state["latest_preview_meta"] = {"yaw": req["yaw"], "pitch": req["pitch"], "zoom": req["zoom"]}
-        prerender_utils.soft_empty_cache()
-
-    with _state_lock:
-        state["latest_preview"] = payload
-    _send_ws_event("camera_adjust.preview_ready", payload)
+        "mesh_status": "downloading",
+        "mesh_ready": False,
+        "mesh_error": "",
+        "mesh_message": label,
+        "download_done": done,
+        "download_total": total,
+        "download_pct": pct,
+    })
 
 
 def _run_vlm_analysis(state: Dict[str, Any]) -> None:
@@ -1347,7 +1013,7 @@ def _run_vlm_analysis(state: Dict[str, Any]) -> None:
             vlm_model=vlm_model,
         )
     except BaseException as exc:  # noqa: BLE001
-        if prerender_utils.is_interrupt(exc):
+        if _is_interrupt(exc):
             raise
         logger.warning("[CameraAdjust] VLM analysis error for node %s: %s", node_id, exc)
         card = None
@@ -1377,68 +1043,233 @@ def _run_vlm_analysis(state: Dict[str, Any]) -> None:
     })
 
 
-def _run_sharp_splat(state: Dict[str, Any]) -> None:
-    """Run Apple SHARP once on the execution thread when a pause starts."""
+def _decode_view_image(data_url: Any):
+    """Decode a browser data URL / base64 PNG or JPEG into an RGB PIL image (or None)."""
+    if not _pil_available or not isinstance(data_url, str) or not data_url.strip():
+        return None
+    try:
+        s = data_url.strip()
+        if s.lower().startswith("data:") and "," in s:
+            s = s.split(",", 1)[1]
+        raw = base64.b64decode(s)
+        img = PILImage.open(io.BytesIO(raw))
+        img.load()
+        if img.mode in ("RGBA", "LA", "P"):
+            rgba = img.convert("RGBA")
+            bg = PILImage.new("RGBA", rgba.size, (0, 0, 0, 255))
+            bg.alpha_composite(rgba)
+            return bg.convert("RGB")
+        return img.convert("RGB")
+    except Exception as exc:
+        logger.warning("[CameraAdjust] Could not decode VLM view image: %s", exc)
+        return None
+
+
+def _lookup_draft_for_vlm(node_id: str) -> Tuple[Any, Dict[str, Any]]:
+    """Pass 1 draft + scene metadata for a node: active pause first, then cached last scene."""
+    node_id = str(node_id)
+    with _state_lock:
+        state = _node_states.get(node_id)
+        if state is not None and state.get("draft_image") is not None:
+            return state.get("draft_image"), {
+                "scene_prompt": state.get("scene_prompt", ""),
+                "vlm_model": state.get("vlm_model", vlm_utils.VLM_MODEL_AUTO),
+                "vlm_mode": state.get("vlm_mode", vlm_utils.VLM_AUTO),
+            }
+        draft = _last_draft_images.get(node_id)
+        last = _last_scenes.get(node_id)
+        meta = {
+            "scene_prompt": (last or {}).get("scene_prompt", ""),
+            "vlm_model": (last or {}).get("vlm_model", vlm_utils.VLM_MODEL_AUTO),
+            "vlm_mode": (last or {}).get("vlm_mode", vlm_utils.VLM_AUTO),
+        }
+    return draft, meta
+
+
+def _maybe_vlm_prompt_for_angle(
+    node_id: str,
+    result: Dict[str, Any],
+    draft_image: Any,
+    template_prompt: str,
+    *,
+    vlm_mode: str,
+    vlm_model: str,
+    scene_prompt: str,
+    changed: bool,
+    horizontal: float,
+    vertical: float,
+    zoom: float,
+    pan_x: float,
+    pan_y: float,
+) -> str:
+    """Use / auto-generate a VLM prompt written from the rotated 3D view, else keep the template."""
+    custom_prompt = result.get("custom_prompt")
+    vlm_used = bool(result.get("vlm_prompt_used", False))
+    edited = bool(result.get("prompt_edited", False)) or bool(result.get("custom_prompt_edited", False))
+    if vlm_used and not edited and isinstance(custom_prompt, str) and custom_prompt.strip():
+        logger.info("[CameraAdjust] Node %s -> using VLM prompt written from the rotated 3D view.", node_id)
+        return custom_prompt.strip()
+    if vlm_utils.normalize_vlm_mode(vlm_mode) == vlm_utils.VLM_OFF:
+        return template_prompt
+    if not changed or vlm_used or edited:
+        return template_prompt
+    clay = _decode_view_image(result.get("clay_b64"))
+    depth = _decode_view_image(result.get("depth_capture_b64")) if clay is None else None
+    target = clay if clay is not None else depth
+    if target is None:
+        return template_prompt
+    if clay is not None:
+        kind = "3d_mesh"
+    else:
+        vk = str(result.get("view_kind") or "")
+        kind = vk if vk and "mesh" not in vk else "depth"
+    try:
+        res = vlm_utils.generate_prompt_from_3d_view(
+            draft_image,
+            target,
+            scene_prompt=scene_prompt,
+            yaw=horizontal,
+            pitch=vertical,
+            zoom=zoom,
+            pan_x=pan_x,
+            pan_y=pan_y,
+            vlm_model=vlm_model,
+            view_kind=kind,
+            mode=vlm_mode,
+        )
+    except BaseException as exc:  # noqa: BLE001
+        if _is_interrupt(exc):
+            raise
+        logger.warning("[CameraAdjust] Node %s auto VLM prompt failed (%s); using template prompt.", node_id, exc)
+        return template_prompt
+    if res.get("ok") and isinstance(res.get("prompt"), str) and res["prompt"].strip():
+        logger.info(
+            "[CameraAdjust] Node %s -> auto VLM prompt from %s view in %.2fs (%s)",
+            node_id, kind, float(res.get("elapsed_s", 0.0) or 0.0), res.get("model", "?"),
+        )
+        return res["prompt"].strip()
+    logger.warning(
+        "[CameraAdjust] Node %s auto VLM prompt unavailable (%s); using template prompt.",
+        node_id, res.get("error", "unknown"),
+    )
+    return template_prompt
+
+
+def _lookup_mesh_bytes(node_id: str) -> Optional[bytes]:
+    """Mesh bytes for a node: from the active paused state, else from the cached last scene."""
+    node_id = str(node_id)
+    with _state_lock:
+        state = _node_states.get(node_id)
+        data = state.get("mesh_bytes") if state is not None else None
+        if not data:
+            last = _last_scenes.get(node_id)
+            data = last.get("mesh_bytes") if last is not None else None
+        if not data:
+            # Multi-tab workflows can share node ids; fall back to any cached scene with a mesh
+            # matching this node's last image hash if available.
+            last = _last_scenes.get(node_id)
+            sha = last.get("image_sha256") if last is not None else None
+            if sha:
+                for entry in _scene_cache.values():
+                    if entry.get("image_sha256") == sha and entry.get("mesh_bytes"):
+                        data = entry.get("mesh_bytes")
+                        break
+    return data
+
+
+def _mesh_input_digest(mesh: Any) -> str:
+    if mesh is None:
+        return ""
+    try:
+        v = getattr(mesh, "vertices", None)
+        f = getattr(mesh, "faces", None)
+        if isinstance(mesh, dict):
+            v, f = mesh.get("vertices"), mesh.get("faces")
+        h = hashlib.sha256()
+        for t in (v, f):
+            if t is None:
+                continue
+            arr = t.detach().cpu().contiguous().numpy() if hasattr(t, "detach") else np.asarray(t)
+            h.update(str(arr.shape).encode("ascii"))
+            h.update(np.ascontiguousarray(arr).tobytes())
+        return h.hexdigest()
+    except Exception:
+        return str(id(mesh))
+
+
+def _run_mesh_build(state: Dict[str, Any]) -> None:
+    """Build (or convert) the low-poly mesh once on the execution thread when a pause starts."""
     node_id = state["node_id"]
     payload = state["payload"]
+    t0 = time.perf_counter()
     try:
-        res = sharp_utils.predict_splat(state["draft_image"])
+        mesh_input = state.get("mesh_input")
+        if mesh_input is not None:
+            data, meta = mesh_utils.convert_comfy_mesh_to_cmsh(mesh_input)
+        else:
+            res = mesh_utils.predict_lowpoly_mesh(
+                state["draft_image"], progress_cb=lambda done, total: _report_download_progress(state, done, total)
+            )
+            data, meta = res["mesh_bytes"], dict(res["mesh_meta"])
+        elapsed = round(time.perf_counter() - t0, 2)
+        meta = dict(meta)
+        meta.update({
+            "has_mesh": True,
+            "mesh_ready": True,
+            "mesh_status": "ready",
+            "mesh_error": "",
+            "mesh_elapsed": elapsed,
+        })
         with _state_lock:
-            if state.get("resumed"):
-                return
-            state["splat_bytes"] = res["splat_bytes"]
-            meta = {
-                "has_splat": True,
-                "splat_ready": True,
-                "splat_status": "ready",
-                "splat_count": int(res["splat_count"]),
-                "splat_total_count": int(res["total_count"]),
-                "splat_bytes": int(res["bytes_size"]),
-                "splat_focal_px": float(res["focal_px"]),
-                "splat_pivot_z": float(res["pivot_z"]),
-                "splat_width": int(res["width"]),
-                "splat_height": int(res["height"]),
-                "sharp_time_s": float(res["inference_s"]),
-                "sharp_total_s": float(res["total_s"]),
-                "sharp_vram_gb": float(res["peak_vram_gb"]),
-                "sharp_dtype": str(res["dtype"]),
-                "sharp_error": "",
-            }
+            state["mesh_bytes"] = data
+            state["mesh_meta"] = dict(meta)
             payload.update(meta)
-        _scene_cache_update(
-            state.get("cache_key"),
-            splat_bytes=res["splat_bytes"],
-            splat_meta=dict(meta),
-        )
-        _send_ws_event("camera_adjust.splat_ready", {"node_id": node_id, **meta})
-    except Exception as exc:
+            if node_id in _last_scenes:
+                _last_scenes[node_id]["mesh_bytes"] = data
+                _last_scenes[node_id]["mesh_meta"] = dict(meta)
+                _last_scenes[node_id]["has_mesh"] = True
+        _scene_cache_update(state.get("cache_key"), mesh_bytes=data, mesh_meta=dict(meta), image_sha256=state.get("image_sha256"))
+        _send_ws_event("camera_adjust.mesh_status", {"node_id": node_id, **meta, "elapsed": elapsed})
+    except BaseException as exc:  # noqa: BLE001
+        if _is_interrupt(exc):
+            raise
         err_msg = f"{type(exc).__name__}: {exc}"
-        logger.exception("[CameraAdjust] SHARP 3DGS failed on node %s — falling back to 2.5D Depth: %s", node_id, err_msg)
+        elapsed = round(time.perf_counter() - t0, 2)
+        logger.exception("[CameraAdjust] Low-poly 3D mesh failed on node %s — keeping the draft depth_map: %s", node_id, err_msg)
+        meta = {
+            "has_mesh": False,
+            "mesh_ready": False,
+            "mesh_status": "error",
+            "mesh_error": err_msg,
+            "mesh_elapsed": elapsed,
+        }
         with _state_lock:
-            state["splat_bytes"] = None
-            meta = {
-                "has_splat": False,
-                "splat_ready": False,
-                "splat_status": "error",
-                "sharp_error": err_msg,
-            }
+            state["mesh_bytes"] = None
+            state["mesh_meta"] = dict(meta)
             payload.update(meta)
-        _send_ws_event("camera_adjust.splat_status", {"node_id": node_id, **meta})
+        _send_ws_event("camera_adjust.mesh_status", {"node_id": node_id, **meta, "elapsed": elapsed})
+
+
 
 
 def _wait_for_user(state: Dict[str, Any]) -> Dict[str, Any]:
     """Pause loop on the execution thread.
 
-    Wakes every PAUSE_POLL_SECONDS (or immediately via wake_event) to honour ComfyUI
-    Cancel, Play/Skip, and queued live-preview requests. All preview rendering runs
-    here, on the execution thread, so it can never race other GPU work.
+    Builds the 3D mesh and runs the one-shot VLM draft analysis first (after the widget opened),
+    then wakes every PAUSE_POLL_SECONDS to honour ComfyUI Cancel and Play/Skip.
     """
     wake: threading.Event = state["wake_event"]
-    if state.get("sharp_pending"):
-        state["sharp_pending"] = False
+    if state.get("mesh_pending"):
+        state["mesh_pending"] = False
         _raise_if_interrupted()
         if not state.get("resumed"):
-            _run_sharp_splat(state)
+            with _state_lock:
+                state["payload"]["mesh_status"] = "loading"
+            _send_ws_event("camera_adjust.mesh_status", {
+                "node_id": state["node_id"], "mesh_status": "loading", "mesh_ready": False,
+                "mesh_meta": None, "mesh_error": "", "elapsed": 0.0,
+            })
+            _run_mesh_build(state)
     if state.get("vlm_pending"):
         state["vlm_pending"] = False
         _raise_if_interrupted()
@@ -1448,45 +1279,30 @@ def _wait_for_user(state: Dict[str, Any]) -> Dict[str, Any]:
         wake.wait(timeout=PAUSE_POLL_SECONDS)
         wake.clear()
         _raise_if_interrupted()
-
         if state.get("resumed"):
             break
-
-        with _state_lock:
-            req = state.get("pending_preview")
-            state["pending_preview"] = None
-        if req is None or not state.get("can_live_preview"):
-            continue
-
-        _process_preview_request(state, req)
-
-        # If Play/Skip was pressed during the 2-3 s render, continue to Pass 2 immediately.
-        _raise_if_interrupted()
-        if state.get("resumed"):
-            break
-
     return state.get("result") or {}
+
+
 
 
 # ---------------------------------------------------------------------------
 # ComfyUI Node Class
 # ---------------------------------------------------------------------------
 class InteractiveCameraAdjust:
-    """Universal interactive camera-angle adjustment node with live WebGL 3D/2.5D preview."""
+    """Interactive camera-angle adjustment node: 3D mesh (Hunyuan3D-2 Turbo) viewport + Z-buffer depth + VLM prompt."""
 
     PAUSE_MODES = ["Always Pause", "Bypass (Pass Through)"]
     DEPTH_MODES = [
         "Auto (Depth Anything V2 Small)",
         "External depth_map",
-        "Off (2.5D Only)",
+        "Off",
     ]
     PROMPT_STYLES = [
         "Universal Edit (Preserve Scene)",
         "Camera Only (Short)",
     ]
-    LIVE_PREVIEW_MODES = list(prerender_utils.LIVE_PREVIEW_MODES)
     VLM_MODES = list(vlm_utils.VLM_MODES)
-    PREVIEW_3D_MODES = list(sharp_utils.PREVIEW_3D_MODES)
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -1494,22 +1310,19 @@ class InteractiveCameraAdjust:
             "required": {
                 "image": ("IMAGE",),
                 "pause_mode": (cls.PAUSE_MODES, {"default": "Always Pause"}),
-                "depth_mode": (cls.DEPTH_MODES, {"default": "Auto (Depth Anything V2 Small)"}),
-                "prompt_style": (cls.PROMPT_STYLES, {"default": "Universal Edit (Preserve Scene)"}),
-                "live_preview": (
-                    cls.LIVE_PREVIEW_MODES,
+                "depth_mode": (
+                    cls.DEPTH_MODES,
                     {
-                        "default": prerender_utils.LIVE_AUTO,
-                        "tooltip": "Option 3: after releasing the mouse/slider, render ONE fast placeholder of the current camera into the preview. Needs model, clip and vae connected; otherwise behaves like v1.2.",
+                        "default": "Auto (Depth Anything V2 Small)",
+                        "tooltip": "Depth map of the unchanged draft, returned on depth_map when the camera is not moved (or on Skip). Moved angles export the rotated 3D mesh Z-buffer depth instead.",
                     },
                 ),
-                "preview_steps": ("INT", {"default": 3, "min": 2, "max": 10, "step": 1, "tooltip": "Sampling steps for the fast live preview placeholder."}),
-                "preview_size": ("INT", {"default": 384, "min": 256, "max": 768, "step": 64, "tooltip": "Longest side (px) of the live preview placeholder."}),
+                "prompt_style": (cls.PROMPT_STYLES, {"default": "Universal Edit (Preserve Scene)"}),
                 "vlm_mode": (
                     cls.VLM_MODES,
                     {
                         "default": vlm_utils.VLM_AUTO,
-                        "tooltip": "One-shot VLM analysis of the draft (subject + orientation + whole-scene layout). Works zero-compile via built-in transformers Qwen2.5-VL-3B-Instruct (no llama-cpp-python required), or picks local HF/GGUF models. Off = relative prompts.",
+                        "tooltip": "Auto (On): analyze the draft once (subject + orientation) and let the local VLM rewrite the prompt from the rotated 3D view on Play / Render Angle. Off: template prompt only (the VLM Prompt button still works).",
                     },
                 ),
             },
@@ -1522,22 +1335,17 @@ class InteractiveCameraAdjust:
                         "tooltip": "Optional original scene prompt to preserve style and details in Pass 2.",
                     },
                 ),
-                "model": ("MODEL", {"tooltip": "Pass 1 model (Krea 2). Needed for the live preview."}),
-                "clip": ("CLIP", {"tooltip": "CLIP loaded with type krea2. Needed for the live preview."}),
-                "vae": ("VAE", {"tooltip": "VAE used by Pass 1. Needed for the live preview."}),
-                "negative": ("CONDITIONING", {"tooltip": "Optional negative conditioning for live previews. If omitted, an empty prompt is encoded."}),
-                "preview_3d_mode": (
-                    cls.PREVIEW_3D_MODES,
-                    {
-                        "default": sharp_utils.PREVIEW_3D_SHARP,
-                        "tooltip": "Interactive viewport backend: 3DGS (SHARP) builds a single-image 3D Gaussian Splatting scene (~1s on RTX 5070 Ti fp16) with 2.5D Depth as instant fallback.",
-                    },
-                ),
                 "vlm_model": (
                     vlm_utils.list_available_vlm_models(),
                     {
                         "default": vlm_utils.VLM_MODEL_AUTO,
-                        "tooltip": "Choose the VLM used for draft scene analysis: Auto, built-in Qwen2.5-VL-3B-Instruct (transformers, zero-compile), or any local HuggingFace VLM / GGUF + mmproj pair recursively discovered under models/LLM/.",
+                        "tooltip": "VLM used for draft analysis and VLM Prompt: Auto, built-in Qwen2.5-VL-3B-Instruct (transformers), or any local HuggingFace VLM / GGUF + mmproj pair recursively discovered under models/LLM/.",
+                    },
+                ),
+                "mesh": (
+                    "MESH",
+                    {
+                        "tooltip": "Optional external 3D mesh (e.g. from Hunyuan3D nodes). When connected it is used as the viewport/depth mesh instead of generating one.",
                     },
                 ),
             },
@@ -1546,8 +1354,8 @@ class InteractiveCameraAdjust:
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "STRING", "INT", "FLOAT")
-    RETURN_NAMES = ("image", "preview_image", "depth_map", "camera_prompt", "switch_index", "denoise")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "STRING", "INT")
+    RETURN_NAMES = ("image", "depth_map", "camera_prompt", "switch_index")
     FUNCTION = "execute"
     CATEGORY = "image/camera"
 
@@ -1564,26 +1372,27 @@ class InteractiveCameraAdjust:
             return float("nan")
         return f"{pause_mode}|{depth_mode}|{prompt_style}|{scene_prompt}"
 
+    @classmethod
+    def VALIDATE_INPUTS(cls, vlm_mode=None, vlm_model=None, depth_mode=None, **kwargs):
+        # Forgiving on purpose: older saved workflows may carry legacy combo values such as
+        # "Auto (Fastest Local QwenVL)", "Prefer 9B (Higher Accuracy)" or "Off (2.5D Only)",
+        # or a vlm_model / mesh_model that is no longer listed. They are normalized at runtime.
+        return True
+
     def execute(
         self,
         image: torch.Tensor,
         pause_mode: str = "Always Pause",
         depth_mode: str = "Auto (Depth Anything V2 Small)",
         prompt_style: str = "Universal Edit (Preserve Scene)",
-        live_preview: str = prerender_utils.LIVE_AUTO,
-        preview_steps: int = prerender_utils.DEFAULT_PREVIEW_STEPS,
-        preview_size: int = prerender_utils.DEFAULT_PREVIEW_SIZE,
+        vlm_mode: str = vlm_utils.VLM_AUTO,
         depth_map: Optional[torch.Tensor] = None,
         scene_prompt: str = "",
-        model=None,
-        clip=None,
-        vae=None,
-        negative=None,
-        vlm_mode: str = vlm_utils.VLM_AUTO,
-        preview_3d_mode: str = sharp_utils.PREVIEW_3D_SHARP,
         vlm_model: str = vlm_utils.VLM_MODEL_AUTO,
+        mesh=None,
         node_id: str = "0",
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, str, int]:
+        **legacy_kwargs,
+    ) -> Tuple[torch.Tensor, torch.Tensor, str, int]:
         node_id = str(node_id)
         scene_prompt = scene_prompt if isinstance(scene_prompt, str) else ""
         sp_clean = scene_prompt.strip()
@@ -1599,18 +1408,19 @@ class InteractiveCameraAdjust:
         # Fast bypass path: never pauses, never loads depth model
         if pause_mode == "Bypass (Pass Through)":
             logger.info("[CameraAdjust] Node %s bypassed (pass-through).", node_id)
-            return (image, image, zero_depth, sp_clean, 1)
+            return (image, zero_depth, sp_clean, 1)
 
+        depth_mode = normalize_depth_mode(depth_mode)
         vlm_norm = vlm_utils.normalize_vlm_mode(vlm_mode)
         vlm_model_str = str(vlm_model or vlm_utils.VLM_MODEL_AUTO)
-        p3d_norm = sharp_utils.normalize_preview_3d_mode(preview_3d_mode)
-        want_sharp = (p3d_norm == sharp_utils.PREVIEW_3D_SHARP)
 
         image_sha256 = _compute_image_sha256(image)
-        cache_key = (image_sha256, depth_mode, p3d_norm, vlm_norm, vlm_model_str, scene_prompt)
+        cache_key = (image_sha256, depth_mode, vlm_norm, vlm_model_str, scene_prompt)
+        if mesh is not None:
+            cache_key = cache_key + ("mesh:" + _mesh_input_digest(mesh),)
         cached = _scene_cache_get(cache_key)
 
-        # Resolve depth map (0.0s from LRU cache on same Pass 1 image)
+        # Resolve draft depth map (0.0s from LRU cache on same Pass 1 image)
         if cached is not None and "depth_tensor" in cached:
             resolved_depth = cached["depth_tensor"]
             depth_source = cached.get("depth_source", "cached")
@@ -1639,54 +1449,37 @@ class InteractiveCameraAdjust:
         if pending_result is not None:
             cached_card = cached.get("scene_card") if cached else None
             cached_vlm_status = cached.get("vlm_status", "off") if cached else "off"
-            cached_splat_meta = cached.get("splat_meta") if cached else None
+            cached_mesh_bytes = cached.get("mesh_bytes") if cached else None
+            cached_mesh_meta = cached.get("mesh_meta") if cached_mesh_bytes else None
             with _state_lock:
+                _last_draft_images[node_id] = image
                 _last_scenes[node_id] = {
                     "image_sha256": image_sha256,
                     "width": target_w,
                     "height": target_h,
                     "has_depth": has_depth,
                     "depth_source": depth_source,
-                    "has_splat": bool(cached_splat_meta),
-                    "splat_meta": dict(cached_splat_meta) if cached_splat_meta else None,
                     "scene_card": cached_card,
                     "vlm_status": cached_vlm_status,
                     "prompt_style": prompt_style,
                     "scene_prompt": scene_prompt,
-                    "preview_3d_mode": p3d_norm,
                     "vlm_mode": vlm_norm,
                     "vlm_model": vlm_model_str,
+                    "has_mesh": bool(cached_mesh_bytes),
+                    "mesh_bytes": cached_mesh_bytes,
+                    "mesh_meta": dict(cached_mesh_meta) if cached_mesh_meta else None,
                 }
             logger.info(
                 "[CameraAdjust] Node %s consuming one-shot pending angle (no pause, cache_hit=%s, yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%)",
                 node_id, cached is not None, pending_result["horizontal"], pending_result["vertical"], pending_result["zoom"],
             )
-            state = {"scene_card": cached_card, "pinned_image": None}
+            state = {"scene_card": cached_card}
             result = pending_result
             _send_ws_event("camera_adjust.replayed", {"node_id": node_id, "cache_hit": cached is not None})
         else:
             result = None
 
-        # Option 3 live preview availability (no rendering happens before the pause opens).
-        live_mode = prerender_utils.normalize_live_mode(live_preview)
-        missing = [n for n, v in (("model", model), ("clip", clip), ("vae", vae)) if v is None]
-        if live_mode == prerender_utils.LIVE_OFF:
-            can_live_preview, live_reason = False, "off"
-        elif missing:
-            can_live_preview, live_reason = False, "missing " + "/".join(missing)
-        else:
-            can_live_preview, live_reason = True, ""
-        try:
-            preview_steps = int(max(2, min(10, int(preview_steps))))
-        except (TypeError, ValueError):
-            preview_steps = prerender_utils.DEFAULT_PREVIEW_STEPS
-        try:
-            preview_size = int(max(256, min(768, int(preview_size))))
-        except (TypeError, ValueError):
-            preview_size = prerender_utils.DEFAULT_PREVIEW_SIZE
-
         if result is None:
-            # Prepare frontend payloads
             preview_data_uri = _tensor_to_b64(image, max_px=800)
 
             payload: Dict[str, Any] = {
@@ -1704,36 +1497,26 @@ class InteractiveCameraAdjust:
                 "horizontal": 0.0,
                 "vertical": 0.0,
                 "zoom": 0.0,
-                "can_live_preview": can_live_preview,
-                "live_preview_mode": live_mode,
-                "live_preview_reason": live_reason,
-                "preview_size": preview_size,
-                "preview_steps": preview_steps,
                 "scene_card": None,
-                "vlm_mode": vlm_utils.normalize_vlm_mode(vlm_mode),
-                "vlm_status": "pending" if vlm_utils.normalize_vlm_mode(vlm_mode) != vlm_utils.VLM_OFF else "off",
-                "preview_3d_mode": sharp_utils.normalize_preview_3d_mode(preview_3d_mode),
-                "has_splat": False,
-                "splat_ready": False,
-                "splat_status": "pending" if sharp_utils.normalize_preview_3d_mode(preview_3d_mode) == sharp_utils.PREVIEW_3D_SHARP else "off",
-                "splat_count": 0,
-                "splat_total_count": 0,
-                "splat_bytes": 0,
-                "splat_focal_px": 0.0,
-                "splat_pivot_z": 0.0,
-                "sharp_time_s": 0.0,
-                "sharp_vram_gb": 0.0,
-                "sharp_dtype": "",
-                "sharp_error": "",
+                "vlm_mode": vlm_norm,
+                "vlm_status": "pending" if vlm_norm != vlm_utils.VLM_OFF else "off",
+                "has_mesh": False,
+                "mesh_ready": False,
+                "mesh_status": "pending",
+                "mesh_error": "",
+                "mesh_vertex_count": 0,
+                "mesh_face_count": 0,
             }
 
             cached_has_vlm = cached is not None and cached.get("vlm_status") in ("ready", "unavailable", "off")
             cached_vlm_status = cached.get("vlm_status", "off") if cached_has_vlm else ("pending" if vlm_norm != vlm_utils.VLM_OFF else "off")
             cached_card = cached.get("scene_card") if cached_has_vlm else None
-            cached_splat_bytes = cached.get("splat_bytes") if (cached and want_sharp) else None
-            cached_splat_meta = cached.get("splat_meta") if (cached and want_sharp and cached_splat_bytes) else None
-            if cached_splat_meta:
-                payload.update(cached_splat_meta)
+            cached_mesh_bytes = cached.get("mesh_bytes") if cached else None
+            cached_mesh_meta = cached.get("mesh_meta") if cached_mesh_bytes else None
+            if cached_mesh_meta:
+                payload.update(cached_mesh_meta)
+                payload.update({"has_mesh": True, "mesh_ready": True, "mesh_status": "ready", "mesh_error": ""})
+                logger.info("[CameraAdjust] Node %s cache HIT for low-poly mesh (%d verts)", node_id, int(cached_mesh_meta.get("mesh_vertex_count", 0)))
             if cached_has_vlm:
                 payload["scene_card"] = cached_card
                 payload["vlm_status"] = cached_vlm_status
@@ -1751,22 +1534,8 @@ class InteractiveCameraAdjust:
                 "scene_prompt": scene_prompt,
                 "width": target_w,
                 "height": target_h,
-                "can_live_preview": can_live_preview,
-                "live_preview_reason": live_reason,
-                "preview_size": preview_size,
-                "preview_steps": preview_steps,
-                "pending_preview": None,
-                "rendering_request_id": None,
-                "latest_preview": None,
-                "preview_cache": {},
                 "draft_image": image,
                 "depth_mode": depth_mode,
-                "preview_depth_enabled": bool(has_depth) or depth_mode != "Off (2.5D Only)",
-                "latest_preview_tensor": None,
-                "latest_preview_meta": None,
-                "pinned_image": None,
-                "pinned_meta": None,
-                "pin_generation": 0,
                 "cache_key": cache_key,
                 "scene_card": cached_card,
                 "draft_orientation": None,
@@ -1774,56 +1543,53 @@ class InteractiveCameraAdjust:
                 "vlm_model": vlm_model_str,
                 "vlm_status": cached_vlm_status,
                 "vlm_pending": (vlm_norm != vlm_utils.VLM_OFF) and not cached_has_vlm,
-                "sharp_pending": want_sharp and (cached_splat_bytes is None),
-                "splat_bytes": cached_splat_bytes,
-                "live_ctx": {
-                    "model": model,
-                    "clip": clip,
-                    "vae": vae,
-                    "negative": negative,
-                    "image": image,
-                } if can_live_preview else None,
+                "mesh_input": mesh,
+                "mesh_pending": cached_mesh_bytes is None,
+                "mesh_bytes": cached_mesh_bytes,
+                "mesh_meta": dict(cached_mesh_meta) if cached_mesh_meta else None,
+                "image_sha256": image_sha256,
             }
 
             with _state_lock:
                 _node_states[node_id] = state
+                _last_draft_images[node_id] = image
                 _last_scenes[node_id] = {
                     "image_sha256": image_sha256,
                     "width": target_w,
                     "height": target_h,
                     "has_depth": has_depth,
                     "depth_source": depth_source,
-                    "has_splat": bool(cached_splat_meta),
-                    "splat_meta": dict(cached_splat_meta) if cached_splat_meta else None,
                     "scene_card": cached_card,
                     "vlm_status": cached_vlm_status,
                     "prompt_style": prompt_style,
                     "scene_prompt": scene_prompt,
-                    "preview_3d_mode": p3d_norm,
                     "vlm_mode": vlm_norm,
                     "vlm_model": vlm_model_str,
+                    "has_mesh": bool(cached_mesh_bytes),
+                    "mesh_bytes": cached_mesh_bytes,
+                    "mesh_meta": dict(cached_mesh_meta) if cached_mesh_meta else None,
                 }
 
             logger.info(
-                "[CameraAdjust] Node %s waiting for user input (depth=%s, %dx%d, live_preview=%s%s)…",
+                "[CameraAdjust] Node %s waiting for user input (depth=%s, %dx%d)…",
                 node_id, depth_source, target_w, target_h,
-                "on" if can_live_preview else "off",
-                f"/{live_mode}" if can_live_preview else (f" ({live_reason})" if live_reason else ""),
             )
-            # Open the widget immediately: zero upfront pre-rendering.
+            # Open the widget immediately: the mesh is built while the user looks at the draft.
             _send_ws_event("camera_adjust.waiting", payload)
 
             try:
                 result = _wait_for_user(state)
             finally:
                 with _state_lock:
-                    # Update last_scenes with any freshly completed VLM/SHARP metadata before releasing state
                     if node_id in _last_scenes:
                         _last_scenes[node_id]["scene_card"] = state.get("scene_card")
                         _last_scenes[node_id]["vlm_status"] = state.get("vlm_status", "off")
-                        if state["payload"].get("splat_ready"):
-                            _last_scenes[node_id]["has_splat"] = True
-                    state["splat_bytes"] = None
+                        if state.get("mesh_bytes"):
+                            # Keep mesh bytes for /camera_adjust/mesh after resume (Render Angle / cached mode).
+                            _last_scenes[node_id]["mesh_bytes"] = state.get("mesh_bytes")
+                            _last_scenes[node_id]["mesh_meta"] = state.get("mesh_meta")
+                            _last_scenes[node_id]["has_mesh"] = True
+                    state["mesh_bytes"] = None
                     if _node_states.get(node_id) is state:
                         _node_states.pop(node_id, None)
                 _send_ws_event("camera_adjust.resumed", {"node_id": node_id})
@@ -1836,14 +1602,13 @@ class InteractiveCameraAdjust:
         pan_y = _clamp(result.get("pan_y", 0.0), -100.0, 100.0)
         anchor_x = _clamp(result.get("anchor_x", 0.5), 0.0, 1.0)
         anchor_y = _clamp(result.get("anchor_y", 0.5), 0.0, 1.0)
-        preview_b64 = result.get("preview_b64")
         custom_prompt_edited = bool(result.get("custom_prompt_edited", False))
         custom_prompt = result.get("custom_prompt")
         draft_orientation = result.get("draft_orientation")
 
         if skipped:
             logger.info("[CameraAdjust] Node %s -> skipped (switch_index=1).", node_id)
-            return (image, image, depth_out, sp_clean, 1, 1.0)
+            return (image, depth_out, sp_clean, 1)
 
         has_manual_override = (
             custom_prompt_edited
@@ -1859,34 +1624,11 @@ class InteractiveCameraAdjust:
             or abs(pan_y) >= PAN_CHANGE_THRESHOLD_PCT
         )
 
-        use_3d_ref = bool(result.get("use_3d_ref", False))
-        render_ref_b64 = result.get("render_ref_b64")
-        depth_capture_b64 = result.get("depth_capture_b64")
-        preview_3d_denoise = prerender_utils.clamp_3d_denoise(
-            result.get("preview_3d_denoise", prerender_utils.DEFAULT_PREVIEW_3D_DENOISE)
-        )
-        pinned_active = state.get("pinned_image") is not None
-        swap_3d_ref = (
-            use_3d_ref
-            and not pinned_active
-            and abs(horizontal) <= prerender_utils.REF3D_MAX_YAW_DEG
-            and bool(render_ref_b64)
-        )
-
         if has_manual_override:
             camera_prompt = custom_prompt.strip()
         elif not changed:
-            logger.info(
-                "[CameraAdjust] Node %s -> neutral angle (switch_index=1).",
-                node_id,
-            )
-            return (image, image, depth_out, sp_clean, 1, 1.0)
-        elif swap_3d_ref:
-            camera_prompt = build_3dref_prompt(
-                scene_prompt=scene_prompt,
-                scene_card=state.get("scene_card"),
-                prompt_style=prompt_style,
-            )
+            logger.info("[CameraAdjust] Node %s -> neutral angle (switch_index=1).", node_id)
+            return (image, depth_out, sp_clean, 1)
         else:
             camera_prompt = build_camera_prompt(
                 horizontal=horizontal,
@@ -1902,33 +1644,38 @@ class InteractiveCameraAdjust:
                 pan_y=pan_y,
             )
 
+        if not has_manual_override and changed:
+            camera_prompt = _maybe_vlm_prompt_for_angle(
+                node_id,
+                result,
+                image,
+                camera_prompt,
+                vlm_mode=vlm_norm,
+                vlm_model=vlm_model_str,
+                scene_prompt=scene_prompt,
+                changed=changed,
+                horizontal=horizontal,
+                vertical=vertical,
+                zoom=zoom,
+                pan_x=pan_x,
+                pan_y=pan_y,
+            )
+
+        depth_capture_b64 = result.get("depth_capture_b64")
         if changed and depth_capture_b64:
-            rotated_depth = prerender_utils.decode_3dgs_depth_b64(depth_capture_b64, target_h, target_w)
+            rotated_depth = mesh_utils.decode_mesh_depth_b64(depth_capture_b64, target_w, target_h)
             if rotated_depth is not None:
                 depth_out = rotated_depth
-                logger.info("[CameraAdjust] Node %s -> using rotated 3DGS depth_map (%dx%d)", node_id, target_w, target_h)
-
-        if swap_3d_ref:
-            ref_rgba = _b64_to_rgba_tensor(render_ref_b64, target_h, target_w)
-            if ref_rgba is not None:
-                primary_out = prerender_utils.fill_3dgs_holes(ref_rgba, draft_image=image)
-                reference_out = image  # original crisp draft -> image2
-                denoise_out = float(preview_3d_denoise)
                 logger.info(
-                    "[CameraAdjust] Node %s -> 3DGS swap active (image=filled_3dgs, preview_image=draft, denoise=%.2f, yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, pan=(%.0f%%,%.0f%%), manual=%s)",
-                    node_id, denoise_out, horizontal, vertical, zoom, pan_x, pan_y, has_manual_override,
+                    "[CameraAdjust] Node %s -> using rotated low-poly mesh Z-buffer depth_map (%dx%d)",
+                    node_id, target_w, target_h,
                 )
-                return (primary_out, reference_out, depth_out, camera_prompt, 2, denoise_out)
-
-        preview_out = _b64_to_tensor(preview_b64, target_h, target_w) if preview_b64 else None
-        if preview_out is None:
-            preview_out = image
 
         logger.info(
-            "[CameraAdjust] Node %s -> yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, pan=(%.0f%%,%.0f%%), manual=%s, switch_index=2, denoise=1.00, prompt='%s'",
+            "[CameraAdjust] Node %s -> yaw=%.1f°, pitch=%.1f°, zoom=%.0f%%, pan=(%.0f%%,%.0f%%), manual=%s, switch_index=2, prompt='%s'",
             node_id, horizontal, vertical, zoom, pan_x, pan_y, has_manual_override, camera_prompt,
         )
-        return (image, preview_out, depth_out, camera_prompt, 2, 1.0)
+        return (image, depth_out, camera_prompt, 2)
 
 
 NODE_CLASS_MAPPINGS = {
@@ -1936,5 +1683,5 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "InteractiveCameraAdjust": "Interactive Camera Adjust",
+    "InteractiveCameraAdjust": "Interactive 3D Camera Adjust",
 }

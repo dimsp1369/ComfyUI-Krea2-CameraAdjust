@@ -1,7 +1,9 @@
-# Zero-compile dependencies for SHARP 3DGS, Auto Depth, and Built-in VLM (Qwen2.5-VL-3B-Instruct).
-# NOTE: llama-cpp-python is NOT required — it is only used optionally if you select a local GGUF model.
-timm>=1.0.0
+# Dependencies for the 3D Mesh (Hunyuan3D-2 Turbo) viewport, Z-buffer depth, Auto Depth and the built-in VLM.
+# NOTE: llama-cpp-python is optional — it is only used if you select a local GGUF VLM model in vlm_model.
 scipy>=1.10.0
 transformers>=4.49.0
 accelerate>=0.30.0
 huggingface_hub>=0.23.0
+scikit-image>=0.22.0
+rembg>=2.0.50
+onnxruntime>=1.16.0

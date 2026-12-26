@@ -28,10 +28,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("ComfyUI-CameraAdjust.vlm")
 
-VLM_AUTO = "Auto (Fastest Local QwenVL)"
-VLM_PREFER_9B = "Prefer 9B (Higher Accuracy)"
+VLM_AUTO = "Auto (On)"
 VLM_OFF = "Off"
-VLM_MODES = [VLM_AUTO, VLM_PREFER_9B, VLM_OFF]
+VLM_MODES = [VLM_AUTO, VLM_OFF]
 
 VLM_MODEL_AUTO = "Auto"
 VLM_BUILTIN_LABEL = "Built-in: Qwen2.5-VL-3B-Instruct (transformers)"
@@ -64,11 +63,14 @@ VLM_MAX_TOKENS = 620
 
 
 def normalize_vlm_mode(mode: Any) -> str:
+    """Map vlm_mode to "Auto (On)" or "Off".
+
+    Legacy saved values ("Auto (Fastest Local QwenVL)", "Prefer 9B (Higher Accuracy)", "Auto", "On")
+    normalize to "Auto (On)"; anything starting with "Off" (e.g. "Off (2.5D Only)") maps to "Off".
+    """
     s = str(mode or "").strip().lower()
-    if s in ("off", "disabled", "none", "relative", "relative (no vlm)"):
+    if s in ("off", "disabled", "none", "false", "0", "relative", "relative (no vlm)") or s.startswith("off"):
         return VLM_OFF
-    if "9b" in s or "accuracy" in s:
-        return VLM_PREFER_9B
     return VLM_AUTO
 
 
@@ -604,10 +606,6 @@ def select_vlm_pair(pairs: List[Dict[str, Any]], mode: str) -> Optional[Dict[str
     mode = normalize_vlm_mode(mode)
     if mode == VLM_OFF:
         return None
-    if mode == VLM_PREFER_9B:
-        sized = [p for p in pairs if float(p.get("size_b") or 0.0) > 0.0]
-        if sized:
-            return min(sized, key=lambda p: (abs(float(p["size_b"]) - 9.0), -float(p["size_b"])))
     return pairs[0]
 
 
@@ -872,7 +870,12 @@ def _run_transformers_vlm(
     model_source: str,
     scene_prompt: str = "",
     display_name: Optional[str] = None,
-) -> Optional[Dict[str, str]]:
+    *,
+    system_prompt: Optional[str] = None,
+    user_text: Optional[str] = None,
+    raw: bool = False,
+    max_tokens: int = VLM_MAX_TOKENS,
+) -> Optional[Any]:
     """Run a zero-compile PyTorch + transformers VLM (no qwen-vl-utils / no llama_cpp)."""
     model = None
     processor = None
@@ -912,9 +915,11 @@ def _run_transformers_vlm(
             device = "cpu"
             model, handler_name = _load_transformers_vlm_model(model_source, torch.float32, "cpu")
 
-        user_text = _build_user_text(scene_prompt)
+        if user_text is None:
+            user_text = _build_user_text(scene_prompt)
+        sys_text = system_prompt if system_prompt is not None else VLM_SYSTEM_PROMPT
         messages = [
-            {"role": "system", "content": VLM_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_text},
             {
                 "role": "user",
                 "content": [
@@ -931,7 +936,7 @@ def _run_transformers_vlm(
                     "role": "user",
                     "content": [
                         {"type": "image"},
-                        {"type": "text", "text": VLM_SYSTEM_PROMPT + "\n\n" + user_text},
+                        {"type": "text", "text": sys_text + "\n\n" + user_text},
                     ],
                 }
             ]
@@ -949,13 +954,15 @@ def _run_transformers_vlm(
 
         in_len = int(inputs["input_ids"].shape[-1]) if "input_ids" in inputs else 0
         with torch.inference_mode():
-            generated = model.generate(**inputs, max_new_tokens=VLM_MAX_TOKENS, do_sample=False)
+            generated = model.generate(**inputs, max_new_tokens=max_tokens, do_sample=False)
         out_tokens = generated[0][in_len:] if in_len > 0 else generated[0]
         if hasattr(processor, "decode"):
             text = processor.decode(out_tokens, skip_special_tokens=True)
         else:
             text = processor.tokenizer.decode(out_tokens, skip_special_tokens=True)
 
+        if raw:
+            return {"text": text, "backend": "transformers", "model": label, "handler": handler_name}
         card = parse_scene_card(text)
         if card is None:
             logger.warning("[CameraAdjust] Transformers VLM (%s) answer was not a valid scene card: %r", label, str(text)[:300])
@@ -989,7 +996,14 @@ def _run_gguf_vlm(
     image_tensor: Any,
     pair: Dict[str, Any],
     scene_prompt: str = "",
-) -> Optional[Dict[str, str]]:
+    *,
+    system_prompt: Optional[str] = None,
+    user_text: Optional[str] = None,
+    raw: bool = False,
+    max_px: int = VLM_IMAGE_MAX_PX,
+    n_ctx: int = VLM_N_CTX,
+    max_tokens: int = VLM_MAX_TOKENS,
+) -> Optional[Any]:
     """Run a local GGUF + mmproj VLM via optional llama-cpp-python."""
     llm = None
     handler = None
@@ -1000,13 +1014,13 @@ def _run_gguf_vlm(
             logger.info("[CameraAdjust] llama_cpp unavailable (%s).", exc)
             return None
 
-        data_uri = _image_to_data_uri(image_tensor)
+        data_uri = _image_to_data_uri(image_tensor, max_px=max_px)
         handler, handler_name = _make_chat_handler(pair["model"], pair["mmproj"])
         try:
             llm = Llama(
                 model_path=pair["model"],
                 chat_handler=handler,
-                n_ctx=VLM_N_CTX,
+                n_ctx=n_ctx,
                 n_gpu_layers=-1,
                 verbose=False,
             )
@@ -1018,15 +1032,17 @@ def _run_gguf_vlm(
             llm = Llama(
                 model_path=pair["model"],
                 chat_handler=handler,
-                n_ctx=VLM_N_CTX,
+                n_ctx=n_ctx,
                 n_gpu_layers=0,
                 verbose=False,
             )
 
-        user_text = _build_user_text(scene_prompt)
+        if user_text is None:
+            user_text = _build_user_text(scene_prompt)
+        sys_text = system_prompt if system_prompt is not None else VLM_SYSTEM_PROMPT
         resp = llm.create_chat_completion(
             messages=[
-                {"role": "system", "content": VLM_SYSTEM_PROMPT},
+                {"role": "system", "content": sys_text},
                 {
                     "role": "user",
                     "content": [
@@ -1036,9 +1052,11 @@ def _run_gguf_vlm(
                 },
             ],
             temperature=0.1,
-            max_tokens=VLM_MAX_TOKENS,
+            max_tokens=max_tokens,
         )
         text = _extract_message_text(resp)
+        if raw:
+            return {"text": text, "backend": "gguf", "model": pair["name"], "handler": handler_name}
         card = parse_scene_card(text)
         if card is None:
             logger.warning("[CameraAdjust] VLM answer was not a valid scene card: %r", text[:300])
@@ -1141,3 +1159,273 @@ def analyze_draft_viewpoint(
             return card
 
     return _try_builtin_transformers(image_tensor, scene_prompt, root)
+
+
+# ---------------------------------------------------------------------------
+# Post-angle VLM prompt generation (draft + rotated 3D view -> Pass 2 prompt)
+# ---------------------------------------------------------------------------
+import threading
+
+_VLM_RUN_LOCK = threading.Lock()
+
+VLM_PROMPT_IMAGE_MAX_PX = 1040
+VLM_PROMPT_N_CTX = 4096
+VLM_PROMPT_MAX_TOKENS = 420
+
+VLM_PROMPT_SYSTEM = (
+    "You are an expert prompt writer for an image-editing model that re-renders a reference image "
+    "from a new camera angle. You receive ONE composite image with two panels: the LEFT panel is the "
+    "ORIGINAL DRAFT (reference for identity, outfit, hair, materials, colors, lighting, environment and "
+    "art style), and the RIGHT panel is the TARGET 3D ANGLE (a 3D clay model render or a depth map) that "
+    "shows the exact camera viewpoint, framing and pose the new image MUST match. "
+    "TOP PRIORITY RULE - STRICT VISIBILITY FILTERING: inspect the RIGHT panel FIRST and include ONLY "
+    "body parts, facial features, clothing or object details, and framing/background elements that are "
+    "ACTUALLY VISIBLE from that exact camera angle and crop. Never copy occluded, turned-away or "
+    "out-of-frame details from the left draft or from the author's scene description. "
+    "Reply with ONE plain-text English image prompt and nothing else."
+)
+
+VLM_PROMPT_USER = """The image is a side-by-side comparison.
+- LEFT panel ("ORIGINAL DRAFT"): the original reference image. Take the subject identity, outfit, hair, materials, colors, lighting, environment and art style from here.
+- RIGHT panel ("TARGET 3D ANGLE"): the exact target camera viewpoint, framing and pose ({view_desc}). The new image MUST match this viewpoint and pose.
+
+{scene_block}Camera hints (context only, never repeat the numbers): {hints}.
+
+STEP 1 - Look at the RIGHT panel first and decide: from which side is the subject seen (front, front three-quarter, side profile, rear three-quarter, from behind), from which elevation (eye level, high-angle looking down, low-angle looking up), how tightly is it framed (wide, medium, close-up), and which parts are visible versus turned away, occluded or cropped out.
+
+STEP 2 - Write ONE clean, concise, ready-to-render English image prompt (about 45-110 words) that describes:
+1. The exact camera viewpoint, framing, elevation and body/object orientation visible in the RIGHT panel (e.g. rear three-quarter view, high-angle view from behind, side profile, close-up).
+2. The exact pose and which parts are visible in the RIGHT panel.
+3. The subject identity, outfit, materials, colors, lighting, background and rendering style from the LEFT panel and the author's description, but ONLY the parts of them that remain visible in the RIGHT panel.
+
+STRICT VISIBILITY FILTERING (top priority):
+- Include only body parts, facial features, clothing/object details and framing elements that are ACTUALLY VISIBLE from the target camera angle and crop in the RIGHT panel.
+- Do NOT copy occluded or out-of-frame details from the author's description or from the LEFT panel.
+- Viewed from behind or rear three-quarter: strictly REMOVE any mention of eyes, eye color, gaze, lips, smile, makeup, facial expression, front-only clothing prints or details, or "looking at camera". Instead describe what IS visible from behind: back of the head, hair, shoulders, back of the clothing, rear silhouette.
+- Side profile: remove frontal eye-contact and full-face descriptions; describe the profile view instead.
+- Zoomed in or cropped: omit lower-body parts, shoes/heels, or background/floor elements that are cropped out of the target view.
+- Same principle for non-human subjects and objects: omit hidden front, side, back or bottom details that are not visible from the target angle.
+
+OUTPUT RULES: plain text only. No markdown, no quotes, no bullet points, no preamble such as "Here is the prompt:". Never mention "left panel", "right panel", "panel", "3D mesh", "clay model", "depth map", "reference image", "composite", or raw degree numbers. Output only the prompt."""
+
+
+def make_vlm_comparison_image(draft_img: Any, target_view_img: Any, max_side: int = 512):
+    """Side-by-side RGB composite: left = Pass 1 draft, right = target 3D view, with labels + divider."""
+    from PIL import Image as PILImage, ImageDraw, ImageFont
+
+    def _prep(im):
+        if not isinstance(im, PILImage.Image):
+            im = _image_to_pil(im, max_px=10 ** 6)
+        im = im.convert("RGB")
+        w, h = im.size
+        scale = float(max_side) / float(max(w, h, 1))
+        if abs(scale - 1.0) > 1e-6:
+            im = im.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), PILImage.Resampling.LANCZOS)
+        return im
+
+    left = _prep(draft_img)
+    right = _prep(target_view_img)
+    header = 22
+    divider = 4
+    panel_h = max(left.size[1], right.size[1])
+    total_w = left.size[0] + divider + right.size[0]
+    canvas = PILImage.new("RGB", (total_w, panel_h + header), (17, 21, 30))
+    canvas.paste(left, (0, header + (panel_h - left.size[1]) // 2))
+    rx = left.size[0] + divider
+    canvas.paste(right, (rx, header + (panel_h - right.size[1]) // 2))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([left.size[0], 0, left.size[0] + divider - 1, panel_h + header], fill=(8, 8, 10))
+    try:
+        font = ImageFont.load_default(size=13)
+    except TypeError:
+        font = ImageFont.load_default()
+    except Exception:
+        font = None
+    kw = {"font": font} if font is not None else {}
+    draw.text((6, 4), "ORIGINAL DRAFT", fill=(235, 238, 245), **kw)
+    draw.text((rx + 6, 4), "TARGET 3D ANGLE", fill=(235, 238, 245), **kw)
+    return canvas
+
+
+def _clean_vlm_generated_prompt(text: Any) -> str:
+    """Strip reasoning blocks, markdown, quotes and labels from a VLM-written prompt."""
+    if text is None:
+        return ""
+    s = str(text)
+    s = re.sub(r"<think>.*?</think>", " ", s, flags=re.DOTALL | re.IGNORECASE)
+    if "</think>" in s.lower():
+        s = re.split(r"</think>", s, flags=re.IGNORECASE)[-1]
+    s = re.sub(r"<think>.*$", " ", s, flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(r"```[a-zA-Z]*", " ", s)
+    s = s.replace("**", "").replace("__", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    label_re = re.compile(
+        r"^(?:here(?:'s| is)(?: the| your| a)?(?: final| generated| image| new)? prompt[^:]{0,40}:|"
+        r"(?:final |generated |image |new |pass 2 |output )?prompt\s*:|answer\s*:|output\s*:)\s*",
+        re.IGNORECASE,
+    )
+    for _ in range(3):
+        s2 = label_re.sub("", s).strip()
+        if s2 == s:
+            break
+        s = s2
+    quote_pairs = (('"', '"'), ("'", "'"), ("\u201c", "\u201d"), ("\u00ab", "\u00bb"), ("`", "`"))
+    for _ in range(2):
+        for a, b in quote_pairs:
+            if len(s) >= 2 and s.startswith(a) and s.endswith(b):
+                s = s[1:-1].strip()
+    s = label_re.sub("", s).strip()
+    return s
+
+
+def _fmt_signed(v: Any, unit: str) -> str:
+    try:
+        x = float(v)
+    except Exception:
+        x = 0.0
+    return f"{x:+.0f}{unit}"
+
+
+def build_vlm_prompt_request(
+    scene_prompt: str = "",
+    yaw: float = 0.0,
+    pitch: float = 0.0,
+    zoom: float = 0.0,
+    pan_x: float = 0.0,
+    pan_y: float = 0.0,
+    view_kind: str = "3d_mesh",
+) -> Tuple[str, str]:
+    kind = str(view_kind or "").lower()
+    if "mesh" in kind or "clay" in kind:
+        view_desc = "shown as an untextured 3D clay model; ignore its gray color and read only geometry, pose and viewpoint"
+    elif "depth" in kind:
+        view_desc = "shown as a depth map where nearer surfaces are brighter; read only geometry, pose and viewpoint"
+    else:
+        view_desc = "a re-projected view of the scene; read only geometry, pose and viewpoint"
+    sp = (scene_prompt or "").strip()
+    scene_block = ("Author's scene description (use only details still visible from the target angle):\n" + sp[:1500] + "\n\n") if sp else ""
+    hints = ", ".join([
+        "yaw=" + _fmt_signed(yaw, "\u00b0"),
+        "pitch=" + _fmt_signed(pitch, "\u00b0"),
+        "zoom=" + _fmt_signed(zoom, "%"),
+        "pan_x=" + _fmt_signed(pan_x, "%"),
+        "pan_y=" + _fmt_signed(pan_y, "%"),
+    ])
+    user = VLM_PROMPT_USER.replace("{view_desc}", view_desc).replace("{scene_block}", scene_block).replace("{hints}", hints)
+    return VLM_PROMPT_SYSTEM, user
+
+
+def _run_vlm_raw_selected(
+    pil_img: Any,
+    system_prompt: str,
+    user_text: str,
+    mode: str = VLM_AUTO,
+    vlm_model: str = VLM_MODEL_AUTO,
+    root: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Run the selected VLM (same routing as analyze_draft_viewpoint) and return raw text."""
+    selected = str(vlm_model or VLM_MODEL_AUTO).strip() or VLM_MODEL_AUTO
+    errors: List[str] = []
+
+    def _tf(src: str, name: str):
+        out = _run_transformers_vlm(pil_img, src, system_prompt=system_prompt, user_text=user_text, raw=True,
+                                    max_tokens=VLM_PROMPT_MAX_TOKENS, display_name=name)
+        if out is None:
+            errors.append(f"transformers VLM {name} failed")
+        return out
+
+    def _builtin():
+        try:
+            src = _resolve_builtin_model_source(root)
+        except Exception as exc:
+            errors.append(f"built-in VLM unavailable ({exc})")
+            return None
+        return _tf(src, VLM_BUILTIN_LOCAL_DIRNAME)
+
+    def _gguf(pair):
+        out = _run_gguf_vlm(pil_img, pair, system_prompt=system_prompt, user_text=user_text, raw=True,
+                            max_px=VLM_PROMPT_IMAGE_MAX_PX, n_ctx=VLM_PROMPT_N_CTX, max_tokens=VLM_PROMPT_MAX_TOKENS)
+        if out is None:
+            errors.append(f"GGUF VLM {pair.get('name')} failed")
+        return out
+
+    if selected != VLM_MODEL_AUTO:
+        if selected == VLM_BUILTIN_LABEL:
+            return _builtin(), "; ".join(errors)
+        match = resolve_vlm_model(selected, root=root)
+        if match is not None:
+            if match.get("builtin"):
+                return _builtin(), "; ".join(errors)
+            if match["backend"] == "transformers":
+                src = match.get("path") or _resolve_builtin_model_source(root)
+                return _tf(src, match["name"]), "; ".join(errors)
+            if match["backend"] == "gguf":
+                if _llama_cpp_available():
+                    return _gguf(match), "; ".join(errors)
+                logger.warning("[CameraAdjust] Selected GGUF model %r requires llama-cpp-python; falling back to built-in VLM.", selected)
+                return _builtin(), "; ".join(errors)
+        logger.warning("[CameraAdjust] Selected vlm_model %r not found; falling back to Auto routing.", selected)
+
+    pairs = discover_vlm_pairs(root)
+    if _llama_cpp_available() and pairs:
+        pair = select_vlm_pair(pairs, mode)
+        if pair is not None:
+            out = _gguf(pair)
+            if out is not None:
+                return out, ""
+    hf_models = discover_hf_vlm_models(root)
+    if hf_models:
+        out = _tf(hf_models[0]["path"], hf_models[0]["name"])
+        if out is not None:
+            return out, ""
+    return _builtin(), "; ".join(errors)
+
+
+def generate_prompt_from_3d_view(
+    draft_image: Any,
+    target_view_image: Any,
+    scene_prompt: str = "",
+    yaw: float = 0.0,
+    pitch: float = 0.0,
+    zoom: float = 0.0,
+    pan_x: float = 0.0,
+    pan_y: float = 0.0,
+    vlm_model: str = VLM_MODEL_AUTO,
+    view_kind: str = "3d_mesh",
+    mode: str = VLM_AUTO,
+    root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Ask the local VLM to write a Pass 2 prompt from the draft + rotated 3D view."""
+    import time as _time
+
+    t0 = _time.perf_counter()
+    kind = str(view_kind or "3d_mesh")
+    try:
+        if draft_image is None or target_view_image is None:
+            return {"ok": False, "error": "Missing draft or target view image", "view_kind": kind}
+        composite = make_vlm_comparison_image(draft_image, target_view_image, max_side=512)
+        system_prompt, user_text = build_vlm_prompt_request(
+            scene_prompt=scene_prompt, yaw=yaw, pitch=pitch, zoom=zoom, pan_x=pan_x, pan_y=pan_y, view_kind=kind,
+        )
+        # Explicit prompt generation: vlm_mode == "Off" only disables automatic analysis,
+        # so route "Auto" like the default fastest-local mode.
+        route_mode = VLM_AUTO if normalize_vlm_mode(mode) == VLM_OFF else mode
+        with _VLM_RUN_LOCK:
+            out, err = _run_vlm_raw_selected(composite, system_prompt, user_text, mode=route_mode, vlm_model=vlm_model, root=root)
+        elapsed = round(_time.perf_counter() - t0, 2)
+        if not out:
+            return {"ok": False, "error": "VLM unavailable or failed" + (f": {err}" if err else ""),
+                    "elapsed_s": elapsed, "view_kind": kind}
+        cleaned = _clean_vlm_generated_prompt(out.get("text"))
+        if len(cleaned) < 12 or len(cleaned.split()) < 4:
+            return {"ok": False, "error": "VLM returned an empty or invalid prompt", "elapsed_s": elapsed,
+                    "model": out.get("model"), "view_kind": kind}
+        logger.info("[CameraAdjust] VLM prompt from %s view (%s) in %.2fs: %s", kind, out.get("model"), elapsed, cleaned[:200])
+        return {"ok": True, "prompt": cleaned, "elapsed_s": elapsed, "model": out.get("model"),
+                "backend": out.get("backend"), "view_kind": kind}
+    except BaseException as exc:  # noqa: BLE001
+        if exc.__class__.__name__ == "InterruptProcessingException" or isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        logger.warning("[CameraAdjust] VLM prompt generation failed (%s: %s)", exc.__class__.__name__, exc)
+        return {"ok": False, "error": f"{exc.__class__.__name__}: {exc}", "elapsed_s": round(_time.perf_counter() - t0, 2),
+                "view_kind": kind}
