@@ -4,7 +4,23 @@ Interactive camera-angle adjustment node for **ComfyUI**. The workflow pauses ri
 
 Works with any scene (characters, vehicles, objects, interiors, landscapes) and any image-edit workflow (Krea 2, Qwen-Image-Edit, Flux, SDXL, etc.).
 
-![Interactive 3D Camera Adjust Node](docs/node_preview.png)
+![Interactive 3D Camera Adjust Node](docs/node_preview_v2.png)
+
+---
+
+## Examples
+
+Multiple camera angles rendered from a **single Pass 1 draft** using the included [Krea 2 Depth Control LoRA workflow](examples/krea2_camera_adjust_depth_lora_workflow.json) and `▶ Render Angle` multi-angle replay (no Pass 1 re-run or 3D mesh rebuild required):
+
+| Pass 1 Draft (Original) | Pass 2 — Angle 1 (Front-Left 3/4) | Pass 2 — Angle 2 (Rear 3/4) |
+| :---: | :---: | :---: |
+| ![Original Pass 1 Draft](docs/examples/draft_original.jpg) | ![Pass 2 Front-Left 3/4](docs/examples/angle1_result.jpg) | ![Pass 2 Rear 3/4](docs/examples/angle2_result.jpg) |
+
+Each angle is guided by the rotated low-poly 3D mesh, its Z-buffer `depth_map`, and the VLM-generated prompt:
+
+| Angle 1 (`Slight R`) — 3D Mesh & Depth | Angle 2 (`Wrap R`) — 3D Mesh & Depth |
+| :---: | :---: |
+| ![Angle 1 3D Mesh and Depth](docs/examples/angle1_mesh_depth.png) | ![Angle 2 3D Mesh and Depth](docs/examples/angle2_mesh_depth.png) |
 
 ---
 
