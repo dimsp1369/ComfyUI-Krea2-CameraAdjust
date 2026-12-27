@@ -1,7 +1,7 @@
 [project]
-name = "comfyui-camera-adjust"
-version = "0.3.0"
-description = "Interactive camera-angle adjustment node for ComfyUI: pause after Pass 1, orbit a low-poly 3D mesh (Hunyuan3D-2 Turbo, auto-downloaded) in a WebGL 1.0 viewport, export the rotated Z-buffer depth map for Depth Control LoRA, and let a local VLM write the Pass 2 prompt from the rotated 3D view."
+name = "comfyui-krea2-cameraadjust"
+version = "1.0.0"
+description = "Interactive 3D Camera Adjust for ComfyUI: pause after Pass 1, orbit a low-poly 3D mesh (Hunyuan3D-2 Turbo) in a WebGL viewport, export the rotated Z-buffer depth map for Depth Control LoRA, and let a local VLM write the Pass 2 camera prompt."
 license = { file = "LICENSE" }
 readme = "README.md"
 dependencies = [
@@ -15,10 +15,9 @@ dependencies = [
 ]
 
 [project.urls]
-# Update this URL if you publish under a different GitHub owner/repository name.
 Repository = "https://github.com/dimsp1369/ComfyUI-Krea2-CameraAdjust"
 
 [tool.comfy]
 PublisherId = "mr47th"
-DisplayName = "ComfyUI-CameraAdjust"
+DisplayName = "Interactive 3D Camera Adjust"
 Icon = ""
